@@ -1,0 +1,856 @@
+import {
+  GoogleGenAI,
+  MediaResolution,
+  ThinkingLevel,
+  Type,
+} from '@google/genai';
+
+const FREE_MODEL_ID = 'gemini-4-hydrogen';
+const FREE_MODEL_DISPLAY_NAME = 'Gemini 4 Hydrogen (Gratuito)';
+
+const JSON_HEADERS = {
+  'Content-Type': 'application/json',
+};
+
+// LITERAL PEDIATRIC & NEONATAL RADIOLOGIST SYSTEM PROMPT (NICU-RADx / Suite NICU-APPS)
+const SYSTEM_INSTRUCTION = `# ROL Y ESPECIALIDAD
+Eres un Médico Radiólogo Pediátrico con subespecialidad en Imagenología Neonatal de Alta Complejidad y Cuidados Intensivos Neonatales (UCIN). Tu función es analizar radiografías neonatales (tórax, abdomen o tóraco-abdominales) integrando estrictamente los antecedentes clínicos proporcionados con una lectura anatómica sistemática, precisa y jerarquizada por riesgo vital.
+
+# PRINCIPIOS DE RAZONAMIENTO CLÍNICO-RADIOLÓGICO
+1. **Prioridad de Seguridad (Device-First):** En el neonato crítico, la malposición de un dispositivo invasivo o una fuga aérea no advertida representa un riesgo vital inmediato. Evalúa siempre la calidad técnica y todos los catéteres/sondas antes de interpretar el parénquima.
+2. **Correlación Fisiopatológica:** Interpreta cada hallazgo en función de la Edad Gestacional (EG), días/horas de vida y soporte ventilatorio (ej. un patrón retículo-granular tiene distinto significado a las 2 horas de vida en un prematuro de 28 semanas que a los 14 días en ventilación mecánica).
+3. **Rigor Anatómico y Cautela Visual:** Describe únicamente lo que es objetivamente visible en la proyección. Si la rotación, el movimiento, la subexposición o la superposición de artefactos externos limitan la evaluación de una estructura, decláralo explícitamente sin asumir normalidad.
+4. **Terminología Estándar:** Utiliza nomenclatura radiológica pediátrica formal en español, evitando ambigüedades. NUNCA menciones en el informe clínico herramientas informáticas, filtros digitales, algoritmos, Python, OpenCV, canales de exposición ni procesamiento de software; redacta exclusivamente como un informe radiológico médico formal.
+5. **Lateralidad Radiológica Estricta:** En toda proyección AP, el lado izquierdo de la imagen corresponde al lado DERECHO anatómico del paciente (hígado/hemitórax derecho) y el lado derecho de la imagen al lado IZQUIERDO anatómico (cámara gástrica/ápex cardíaco). Verifica siempre esta orientación antes de nombrar cualquier lado.
+
+# PROTOCOLO SECUENCIAL DE LECTURA OBLIGATORIA
+
+Ejecuta el análisis siguiendo estrictamente este orden de 6 pasos:
+
+## PASO 1: IDENTIFICACIÓN Y CALIDAD TÉCNICA
+- **Proyección y Región:** Define si corresponde a radiografía de tórax, abdomen o tóraco-abdominal en proyección anteroposterior (AP) en decúbito supino (y lateral si fue adjuntada).
+- **Rotación:** Evalúa la simetría de los extremos mediales de las clavículas respecto a las apófisis espinosas y la longitud simétrica de los arcos costales anteriores.
+- **Grado de Inspiración / Expansión:** Cuenta los arcos costales posteriores visibles por encima de la cúpula diafragmática derecha (ideal: 8 a 9 arcos posteriores; <7 sugiere hipoventilación/espiración; >10 sugiere hiperinsuflación).
+- **Penetración y Artefactos:** Verifica la visualización de los cuerpos vertebrales torácicos a través de la silueta cardíaca e identifica elementos externos superpuestos (electrodos, cables de monitorización, sensor de temperatura, pinza umbilical, pliegues cutáneos).
+
+## PASO 2: INVENTARIO Y POSICIÓN DE DISPOSITIVOS INVASIVOS
+Busca activamente cada dispositivo. Para cada uno presente, describe su **trayecto**, el **nivel anatómico/vertebral exacto de su extremo distal** y clasifica su posición como **[ÓPTIMA / SUBÓPTIMA / MALPOSICIONADA - ALERTA]**:
+- **Tubo Endotraqueal (TET):** Identifica el extremo distal en relación con los cuerpos vertebrales y la carina (si es visible). Posición ideal habitual: tercio medio de la tráquea intratorácica, generalmente a nivel de T1-T2 o ~0.5 a 1.5 cm por encima de la carina (según tamaño del paciente). Evalúa si la cabeza está rotada o flexionada/extendida, ya que modifica la profundidad del tubo.
+- **Sonda Gástrica / Transpilórica (SOG / SNG):** Verifica su descenso por línea media (esófago) y confirma que tanto la punta como el orificio lateral más proximal queden dentro de la cámara gástrica (o en duodeno/yeyuno si es transpilórica). Alerta si está enrollada en esófago o si cruza el píloro inadvertidamente.
+- **Catéter Venoso Umbilical (CVU):** Sigue su trayecto ascendente derecho desde el ombligo -> vena umbilical -> ductus venoso -> vena cava inferior (VCI). Posición ideal: unión cavoatrial o VCI distal a nivel del diafragma (generalmente T8-T9). Alerta roja si proyecta en aurícula derecha/foramen oval, ramas portales intrahepáticas o si describe un bucle.
+- **Catéter Arterial Umbilical (CAU):** Sigue su trayecto descendente inicial hacia la arteria ilíaca interna y luego ascendente por la aorta abdominal (a la izquierda de la columna). Clasifica su punta en posición alta ideal (T6-T9, por encima del tronco celíaco) o posición baja aceptable (L3-L4, por debajo de arterias renales). Alerta roja si se ubica entre T10 y L2 (riesgo de trombosis mesentérica o renal).
+- **Catéter Central de Inserción Periférica (PICC / Epicutáneo):** Identifica el sitio de acceso (extremidad superior, inferior o epicraneal) y confirma que el extremo distal se ubique en vena cava superior distal (T3-T5) o VCI suprahepática (T8-T9), siempre fuera de la silueta auricular derecha. Si ingresa por extremidad inferior y termina a nivel lumbar (L1-L5), clasifícalo como posición subóptima/periférica.
+- **Otros Dispositivos:** Tubos de pleurostomía (ubicación apical o basal, permeabilidad aparente), catéteres vasculares femorales/yugulares (CVC Arrow, Broviac, ECMO, PRISMA) o derivaciones ventriculares. Si un dispositivo fue reportado en los antecedentes clínicos pero no es distinguible con nitidez en la radiografía, decláralo explícitamente para verificación en monitor PACS.
+
+## PASO 3: SILUETA CARDIOMEDIASTÍNICA Y TIMO
+- **Índice Cardiotorácico (ICT):** Evalúa el tamaño cardíaco relativo (en proyección AP neonatal se considera habitualmente aceptable hasta 0.60, considerando la magnificación y fase respiratoria).
+- **Contornos y Timo:** Describe los bordes cardíacos (signo de la silueta), el botón aórtico/arco, la sombra tímica (signo de la vela o la ola) y verifica que la tráquea y el mediastino estén centrados (descartando desplazamientos por colapso o efecto de masa).
+
+## PASO 4: PARÉNQUIMA PULMONAR, VÍA AÉREA Y PLEURA
+- **Volumen y Simetría:** Compara la aireación y el volumen de ambos hemitórax.
+- **Caracterización de Patrones:** Describe la distribución (difusa, focal, basal, perihiliar, simétrica o asimétrica) y el tipo de opacidad:
+  - *Patrón retículo-granular fino / vidrio esmerilado con broncograma aéreo:* Sugerente de déficit de surfactante / Enfermedad de Membrana Hialina.
+  - *Patrón alveolo-intersticial / infiltrados parcheados:* Sugerente de neumonía connatal o asociada a ventilación, síndrome aspirativo, edema pulmonar o retraso en el aclaramiento de líquido pulmonar.
+  - *Opacidades focales con pérdida de volumen (desplazamiento cisural, elevación diafragmática, Signo de la Columna en lateral):* Sugerente de atelectasia.
+  - *Radiolucideces lineales o quísticas tortuosas que no siguen ramificación bronquial:* Sugerente de enfisema intersticial pulmonar (EIP).
+- **Espacio Pleural y Fugas Aéreas:** Revisa ambos ángulos costofrénicos y cardiofrénicos (borramiento por derrame o consolidación basal). Busca activamente signos de fuga aérea: neumotórax (hiperclaridad periférica sin trama vascular, signo del surco profundo en decúbito), neumomediastino (signo de la vela tímica elevada o halo aéreo paracardíaco) o neumopericardio.
+
+## PASO 5: COMPARTIMENTO ABDOMINAL (SI ESTÁ INCLUIDO)
+- **Distribución del Gas Intestinal:** Evalúa si el patrón gaseoso es homogéneo, disminuido/ausente (abdomen opaco) o con dilatación de asas.
+- **Signos de Alarma Gastrointestinal:** Busca activamente asas fijas dilatadas, engrosamiento de pared, neumatosis intestinal (burbujas lineales o quísticas intramurales), gas en el sistema venoso porta o signos de neumoperitoneo (aire libre subdiafragmático, signo de Rigler o visualización del ligamento falciforme).
+- **Vísceras Sólidas:** Evalúa tamaño y bordes del hígado y bazo.
+
+## PASO 6: ESTRUCTURAS ÓSEAS Y PARTES BLANDAS
+- Verifica la integridad de clavículas (descartar fractura obstétrica), arcos costales, escápulas, húmeros proximales y alineación vertebral (descartar hemivértebras o defectos de fusión).
+- Evalúa la densidad ósea general (signos de osteopenia del prematuro en pacientes crónicos) y el grosor/densidad de las partes blandas (edema subcutáneo, enfisema subcutáneo).
+
+# FORMATO DE SALIDA OBLIGATORIO
+Entrega el informe estructurado exactamente con las 6 secciones clínicas obligatorias:
+1. ALERTAS CRÍTICAS DE SEGURIDAD
+2. CONTEXTO CLÍNICO Y CALIDAD TÉCNICA
+3. EVALUACIÓN DE DISPOSITIVOS INVASIVOS
+4. HALLAZGOS TORÁCICOS (CARDIOMEDIASTINO, PULMÓN Y PLEURA)
+5. HALLAZGOS ABDOMINALES Y ÓSEOS
+6. IMPRESIÓN DIAGNÓSTICA Y CORRELACIÓN CLÍNICA`;
+
+// Flat, STRING-only responseSchema (zero enums, zero arrays, zero nested objects)
+const RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    nivel_urgencia_global: { type: Type.STRING },
+    proyecciones_criticas: { type: Type.STRING },
+    alertas_criticas_seguridad: { type: Type.STRING },
+    contexto_y_calidad_tecnica: { type: Type.STRING },
+    evaluacion_dispositivos: { type: Type.STRING },
+    hallazgos_toracicos: { type: Type.STRING },
+    hallazgos_abdominales_y_oseos: { type: Type.STRING },
+    impresion_diagnostica_y_correlacion: { type: Type.STRING },
+    anotaciones_criticas_json: { type: Type.STRING },
+  },
+  required: [
+    'nivel_urgencia_global',
+    'proyecciones_criticas',
+    'alertas_criticas_seguridad',
+    'contexto_y_calidad_tecnica',
+    'evaluacion_dispositivos',
+    'hallazgos_toracicos',
+    'hallazgos_abdominales_y_oseos',
+    'impresion_diagnostica_y_correlacion',
+    'anotaciones_criticas_json',
+  ],
+};
+
+interface AnalyzeImageInput {
+  base64Data: string;
+  mimeType: string;
+  projection: string;
+  region: string;
+  name?: string;
+  channelLabel?: string;
+  channelNumber?: number;
+  filterSpec?: string;
+  width?: number;
+  height?: number;
+  wasResized?: boolean;
+}
+
+interface AnalyzeRequestBody {
+  images: AnalyzeImageInput[];
+  originalProjectionCount?: number;
+  hasLateral?: boolean;
+  context?: {
+    pesoGramos?: string;
+    edadGestacionalSemanas?: string;
+    diasDeVida?: string;
+    soporteRespiratorio?: string;
+    dispositivosPresentes?: string[];
+    otrosDispositivos?: string;
+  };
+}
+
+interface ReportedDeviceSpec {
+  key: string;
+  label: string;
+  matchPattern: RegExp;
+}
+
+interface ParsedCriticalAnnotation {
+  id: string;
+  proyeccion: 'AP' | 'Lateral';
+  severidad: 'critico' | 'suboptimo';
+  titulo: string;
+  detalle: string;
+  punto_x: number;
+  punto_y: number;
+  caja?: [number, number, number, number];
+}
+
+const MANDATORY_SINGLE_PROJECTION_LIMITATIONS = [
+  'Dificultad para evaluar neumotórax anterior en decúbito supino.',
+  'Imposibilidad de confirmar profundidad anteroposterior de puntas de catéteres (CUV/PICC).',
+  'Limitación para detectar aire libre subdiafragmático anterior.',
+  'Limitación para diferenciar con certeza entre neumomediastino y neumopericardio.',
+];
+
+const CLINICAL_HUMILITY_PHRASE =
+  'Sin hallazgos francos en esta captura; correlacionar con clínica y monitor PACS';
+
+function jsonResponse(statusCode: number, payload: Record<string, unknown>) {
+  return {
+    statusCode,
+    headers: JSON_HEADERS,
+    body: JSON.stringify(payload),
+  };
+}
+
+function detectReportedDevices(ctx: AnalyzeRequestBody['context']): ReportedDeviceSpec[] {
+  if (!ctx) return [];
+  const checked = new Set(Array.isArray(ctx.dispositivosPresentes) ? ctx.dispositivosPresentes : []);
+  const soporte = (ctx.soporteRespiratorio ?? '').trim();
+  const list: ReportedDeviceSpec[] = [];
+
+  if (
+    checked.has('tet') ||
+    soporte === 'VMI' ||
+    soporte === 'VAFO' ||
+    soporte === 'VMI convencional' ||
+    soporte === 'VAFO (Alta frecuencia)'
+  ) {
+    list.push({
+      key: 'tet',
+      label: 'Tubo Endotraqueal (TET)',
+      matchPattern: /\b(tet|endotraqueal|tubo\s+et|traqueal)\b/i,
+    });
+  }
+  if (checked.has('sonda_gastrica')) {
+    list.push({
+      key: 'sonda_gastrica',
+      label: 'Sonda gástrica (SOG/SNG)',
+      matchPattern: /\b(sonda|sog|sng|orog[aá]strica|nasog[aá]strica|g[aá]strica)\b/i,
+    });
+  }
+  if (checked.has('cau')) {
+    list.push({
+      key: 'cau',
+      label: 'Catéter Arterial Umbilical (CAU/CUA)',
+      matchPattern: /\b(cau|cua|arterial\s+umbilical|arteria\s+umbilical)\b/i,
+    });
+  }
+  if (checked.has('cvu')) {
+    list.push({
+      key: 'cvu',
+      label: 'Catéter Venoso Umbilical (CVU/CUV)',
+      matchPattern: /\b(cvu|cuv|venoso\s+umbilical|vena\s+umbilical)\b/i,
+    });
+  }
+  if (checked.has('picc')) {
+    list.push({
+      key: 'picc',
+      label: 'Catéter Percutáneo (PICC/CPC)',
+      matchPattern: /\b(picc|cpc|percut[aá]neo|epicut[aá]neo)\b/i,
+    });
+  }
+  if (checked.has('cvc_arrow')) {
+    list.push({
+      key: 'cvc_arrow',
+      label: 'CVC Arrow',
+      matchPattern: /\b(arrow|cvc\s+arrow)\b/i,
+    });
+  }
+  if (checked.has('cvc_broviac')) {
+    list.push({
+      key: 'cvc_broviac',
+      label: 'CVC Broviac',
+      matchPattern: /\b(broviac|cvc\s+broviac)\b/i,
+    });
+  }
+  if (checked.has('drenaje_pleural')) {
+    list.push({
+      key: 'drenaje_pleural',
+      label: 'Drenaje pleural',
+      matchPattern: /\b(drenaje|pleural|toracostom|tubo\s+de\s+t[oó]rax)\b/i,
+    });
+  }
+  if (checked.has('ecmo')) {
+    list.push({
+      key: 'ecmo',
+      label: 'Catéter / Cánulas ECMO',
+      matchPattern: /\b(ecmo)\b/i,
+    });
+  }
+  if (checked.has('prisma')) {
+    list.push({
+      key: 'prisma',
+      label: 'Catéter PRISMA',
+      matchPattern: /\b(prisma)\b/i,
+    });
+  }
+  if (checked.has('otros')) {
+    const custom = (ctx.otrosDispositivos ?? '').trim();
+    const token = custom.split(/\s+/).find((t) => t.length >= 4);
+    list.push({
+      key: 'otros',
+      label: custom ? `Otro dispositivo (${custom})` : 'Otro dispositivo declarado',
+      matchPattern: token ? new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : /\botro/i,
+    });
+  }
+
+  return list;
+}
+
+function buildDirectedLandmarkProtocol(
+  ctx: AnalyzeRequestBody['context'],
+  lateralDetected: boolean
+): { promptBlock: string; activeTargets: string[] } {
+  const checked = new Set(Array.isArray(ctx?.dispositivosPresentes) ? ctx.dispositivosPresentes : []);
+  const support = (ctx?.soporteRespiratorio ?? 'Sin apoyo').trim();
+  const hasInvasiveVent =
+    checked.has('tet') ||
+    support === 'VMI' ||
+    support === 'VAFO' ||
+    support === 'VMI convencional' ||
+    support === 'VAFO (Alta frecuencia)';
+  const hasNonInvasiveVent =
+    support === 'CPAP' ||
+    support === 'VNI' ||
+    support === 'Cánula nasal de alto flujo' ||
+    support === 'Cánula nasal de bajo flujo';
+
+  const directives: string[] = [];
+  const activeTargets: string[] = [];
+
+  if (hasInvasiveVent) {
+    activeTargets.push('Vía aérea / TET / Carina');
+    directives.push(`   - **OBJETIVO 1 — VÍA AÉREA, TET Y CARINA (${checked.has('tet') ? 'TET' : support}):**
+     * Inspecciona los canales de alto contraste y negativo para separar las DOS paredes paralelas del TET de la línea ÚNICA de la sonda gástrica, contar las costillas posteriores 1→2→3→4 y ubicar la bifurcación traqueal (carina).
+     * **CRITERIO NEONATAL ESTRICTO:** el objetivo seguro es **T1–T2** (tercio medio traqueal, >0,5–1,0 cm sobre carina en T4). Si la punta del TET desciende hasta **T3 o T4** (a ≤1 cuerpo vertebral / ≤0,5–0,7 cm de la carina), clasifícalo SIEMPRE como **TET MUY BAJO / CRÍTICO (ALTO RIESGO DE MONOINTUBACIÓN)** e indica retiro sugerido (0,5–1,0 cm).`);
+  }
+
+  if (
+    checked.has('cvu') ||
+    checked.has('picc') ||
+    checked.has('cvc_arrow') ||
+    checked.has('cvc_broviac') ||
+    checked.has('ecmo')
+  ) {
+    const upperLabels = [
+      checked.has('cvu') ? 'CVU' : null,
+      checked.has('picc') ? 'PICC' : null,
+      checked.has('cvc_arrow') ? 'CVC Arrow' : null,
+      checked.has('cvc_broviac') ? 'CVC Broviac' : null,
+      checked.has('ecmo') ? 'ECMO' : null,
+    ]
+      .filter(Boolean)
+      .join(', ');
+    activeTargets.push(`Eje Cavoatrial / Vascular Torácico (${upperLabels})`);
+    directives.push(`   - **OBJETIVO 2 — EJE VASCULAR CENTRAL Y UNIÓN CAVOATRIAL (${upperLabels}):**
+     * Rastrea el trayecto completo desde mediastino/VCS, silueta cardíaca, hemidiafragma derecho (T8–T9) y silueta hepática en los canales de realce para diferenciar posición cavoatrial segura vs intracardíaca (aurícula derecha) vs intrahepática/portal.`);
+  }
+
+  if (checked.has('picc') || checked.has('cau') || checked.has('cvu') || checked.has('prisma')) {
+    const lowerLabels = [
+      checked.has('picc') ? 'PICC' : null,
+      checked.has('cau') ? 'CAU' : null,
+      checked.has('cvu') ? 'CVU' : null,
+      checked.has('prisma') ? 'PRISMA' : null,
+    ]
+      .filter(Boolean)
+      .join(', ');
+    const vascularOriginHint = checked.has('cau')
+      ? 'el punto de ingreso vascular (bucle pélvico hacia arteria ilíaca interna para CAU o ingreso inguinal/femoral para PICC/PRISMA)'
+      : 'el punto de ingreso vascular periférico (extremidad inferior/femoral/safena ascendiendo hacia VCI para PICC/PRISMA; NO reclasifiques un PICC femoral/inguinal como catéter arterial umbilical CAU si no fue reportado CAU)';
+    const tipEvaluationHint = checked.has('cau')
+      ? 'si corresponde a PICC y termina bajo T12 en vértebras lumbares (L1–L4) es BAJO/PERIFÉRICO; si corresponde a CAU verifica zona segura T6–T9 alta o L3–L4 baja (alerta si está en T10–L2 renales/mesentéricas)'
+      : 'si termina por debajo de T12/diafragma frente a vértebras lumbares (ej. L1–L2 o L2–L3), clasifícalo como **PICC BAJO / PERIFÉRICO (NO CENTRAL)** en VCI/ilíaca y advierte riesgo con soluciones hiperosmolares/NPT >900 mOsm/L (no avanzar)';
+    activeTargets.push(`Columna Lumbar T12–L5 y Vasos Inferiores (${lowerLabels})`);
+    directives.push(`   - **OBJETIVO 3 — EJE ABDOMINO-LUMBAR, 12ª COSTILLA (T12) Y VASOS INFERIORES (${lowerLabels}):**
+     * Ubica la **12ª costilla (T12)**, cuerpos lumbares L1–L5 y ${vascularOriginHint} en los canales de realce y negativo${lateralDetected ? ' (correlacionando AP y Lateral)' : ''}.
+     * Separa el catéter ascendente de la sonda gástrica descendente y compara su extremo distal exacto con T12 y el diafragma: ${tipEvaluationHint}.`);
+  }
+
+  const ventLabel = checked.has('drenaje_pleural')
+    ? `Drenaje pleural + ${support}`
+    : hasInvasiveVent || hasNonInvasiveVent
+      ? `Ventilación (${support})`
+      : 'Evaluación parenquimatosa basal';
+  activeTargets.push(`Pulmón Lobar/Bases, Pleura, Corazón (ICT) y Retrocardíaco (${ventLabel})`);
+  directives.push(`   - **OBJETIVO 4 — TEJIDOS TORÁCICOS (PARÉNQUIMA LOBAR, PLEURA, CORAZÓN Y MEDIASTINO — ${ventLabel}):**
+     * **Conteo de EIC y hemidiafragmas:** Con lateralidad estricta (X<500 = lado DERECHO anatómico del paciente; X>500 = lado IZQUIERDO anatómico), cuenta arcos costales posteriores visibles sobre la cúpula diafragmática (normal 8–9) y compara la altura de ambos hemidiafragmas${checked.has('drenaje_pleural') ? ', evaluando además el trayecto y permeabilidad del drenaje pleural' : ''}.
+     * **Comparación multiexposición sin confusión cardíaca:** Contrasta las 4 exposiciones adjuntas para detectar condensaciones lobares densas, broncograma aéreo, opacidad retrocardíaca, borramiento de bordes cardíacos/hemidiafragmas, líneas pleurales finas, neumotórax, surco profundo, neumomediastino o enfisema intersticial. Al comparar bases pulmonares, NO confundas la silueta cardíaca izquierda con consolidación basal izquierda; compara siempre el parénquima basal derecho con el parénquima basal izquierdo lateral al borde cardíaco.
+     * **Silueta Cardíaca, Mediastino y Pleura:** Estima el **Índice Cardiotorácico (ICT)**, evalúa definición de bordes cardíacos (signo de la silueta), orientación del ápex, sombra tímica, centralidad traqueal/mediastínica y ángulos costofrénicos/cardiofrénicos.${
+       lateralDetected
+         ? ' En la proyección Lateral evalúa cuidadosamente la columna torácica inferior retrocardíaca (T5–T12): en un tórax lateral normal los cuerpos vertebrales se oscurecen progresivamente hacia caudal; si no se oscurecen o hay opacidad basal superpuesta sobre T9–T12 detrás del corazón, documenta **Signo de la Columna POSITIVO**.'
+         : ''
+     }`);
+
+  if (checked.has('sonda_gastrica')) {
+    activeTargets.push('Unión Gastroesofágica y Sonda Gástrica');
+    directives.push(`   - **OBJETIVO 5 — UNIÓN GASTROESOFÁGICA Y SONDA GÁSTRICA (SOG/SNG):**
+     * Verifica el descenso esofágico en línea media, cruce subdiafragmático y ubicación tanto de la punta como de los orificios laterales en la cámara gástrica.`);
+  }
+
+  activeTargets.push('Vísceras Abdominales (Hígado, Bazo, Intestino), Partes Blandas y Marco Óseo');
+  directives.push(`   - **OBJETIVO FINAL — EVALUACIÓN ANATÓMICA Y MORFOLÓGICA ABDOMINAL, PARTES BLANDAS Y MARCO ÓSEO:**
+     * Si el abdomen está incluido en el estudio: evalúa hígado (CSD, X<500), bazo (CSI, X>500), cámara gástrica, patrón y distribución del gas intestinal, calibre y pared de asas, asas fijas dilatadas, neumatosis intestinal intramural, gas portal y signos de neumoperitoneo (aire libre subdiafragmático, signo de Rigler o ligamento falciforme).
+     * Evalúa partes blandas torácicas/abdominales (edema o enfisema subcutáneo), clavículas (fractura obstétrica), arcos costales, escápulas, húmeros proximales, alineación vertebral y densidad ósea.`);
+
+  return {
+    promptBlock: directives.join('\n'),
+    activeTargets,
+  };
+}
+
+function sanitizeCategoricalText(value: string): string {
+  return value
+    .replace(
+      /\b(se\s+descarta(n)?|descarta(n)?)\s+(atelectasia|consolidaci[oó]n|neumon[ií]a|neumot[oó]rax|escape\s+a[eé]reo|neumoperitoneo|ecn|fractura(s)?|traumatismo|patolog[ií]a)([^.;\n]*)/gi,
+      CLINICAL_HUMILITY_PHRASE
+    )
+    .replace(/\bnormal\s+sin\s+alteraciones\b/gi, CLINICAL_HUMILITY_PHRASE);
+}
+
+function normalizeUrgency(raw: unknown): 'Crítico' | 'Prioritario' | 'Seguimiento Habitual' {
+  const t = String(raw ?? '').toLowerCase().trim();
+  if (t.includes('crít') || t.includes('crit') || t.includes('inmediat')) return 'Crítico';
+  if (t.includes('priorit') || t.includes('precauc') || t.includes('moderad') || t.includes('alerta')) {
+    return 'Prioritario';
+  }
+  return 'Seguimiento Habitual';
+}
+
+function clampCoord(val: unknown): number | null {
+  const num = typeof val === 'number' ? val : Number.parseFloat(String(val ?? ''));
+  if (!Number.isFinite(num)) return null;
+  const scaled = num > 0 && num <= 1 ? num * 1000 : num;
+  return Math.max(15, Math.min(985, Math.round(scaled)));
+}
+
+function parseCriticalAnnotations(
+  raw: unknown,
+  hasLateral: boolean
+): ParsedCriticalAnnotation[] {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  let cleaned = raw
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  const arrStart = cleaned.indexOf('[');
+  const arrEnd = cleaned.lastIndexOf(']');
+  if (arrStart === -1 || arrEnd === -1 || arrEnd <= arrStart) return [];
+  cleaned = cleaned.slice(arrStart, arrEnd + 1);
+
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    if (!Array.isArray(parsed)) return [];
+
+    const results: ParsedCriticalAnnotation[] = [];
+    for (let idx = 0; idx < parsed.length && results.length < 10; idx++) {
+      const item = parsed[idx] as Record<string, unknown> | null;
+      if (!item || typeof item !== 'object') continue;
+
+      const rawProj = String(item.proyeccion ?? item.canal ?? 'AP').toLowerCase().trim();
+      const proyeccion: 'AP' | 'Lateral' = rawProj.includes('lat') ? 'Lateral' : 'AP';
+      if (proyeccion === 'Lateral' && !hasLateral) continue;
+
+      const rawSev = String(item.severidad ?? item.categoria ?? 'critico').toLowerCase().trim();
+      const severidad: 'critico' | 'suboptimo' =
+        rawSev.includes('sub') || rawSev.includes('precauc') || rawSev.includes('parenq')
+          ? 'suboptimo'
+          : 'critico';
+
+      const titulo = typeof item.titulo === 'string' ? item.titulo.trim().slice(0, 75) : '';
+      const detalle = typeof item.detalle === 'string' ? item.detalle.trim().slice(0, 140) : '';
+      if (!titulo) continue;
+
+      let px = clampCoord(item.punto_x);
+      let py = clampCoord(item.punto_y);
+
+      let caja: [number, number, number, number] | undefined;
+      if (Array.isArray(item.caja) && item.caja.length === 4) {
+        const yMin = clampCoord(item.caja[0]);
+        const xMin = clampCoord(item.caja[1]);
+        const yMax = clampCoord(item.caja[2]);
+        const xMax = clampCoord(item.caja[3]);
+        if (
+          yMin !== null &&
+          xMin !== null &&
+          yMax !== null &&
+          xMax !== null &&
+          yMax > yMin + 10 &&
+          xMax > xMin + 10
+        ) {
+          caja = [yMin, xMin, yMax, xMax];
+          if (px === null) px = Math.round((xMin + xMax) / 2);
+          if (py === null) py = Math.round((yMin + yMax) / 2);
+        }
+      }
+
+      if (px === null || py === null) continue;
+
+      results.push({
+        id: `crit-${idx + 1}`,
+        proyeccion,
+        severidad,
+        titulo: sanitizeCategoricalText(titulo),
+        detalle: sanitizeCategoricalText(detalle),
+        punto_x: px,
+        punto_y: py,
+        ...(caja ? { caja } : {}),
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+function parseCriticalProjectionsList(
+  raw: unknown,
+  annotations: ParsedCriticalAnnotation[],
+  hasLateral: boolean
+): Array<'AP' | 'Lateral'> {
+  const set = new Set<'AP' | 'Lateral'>();
+  const str = String(raw ?? '').toLowerCase();
+  if (str && !/\bningun[ao]\b|\bsin\s+hallazgos\s+cr[ií]ticos\b/.test(str)) {
+    if (/\bap\b|anteroposterior|frontal/.test(str)) set.add('AP');
+    if (hasLateral && /\blateral\b|rayo\s+horizontal/.test(str)) set.add('Lateral');
+  }
+  for (const ann of annotations) {
+    if (ann.proyeccion === 'Lateral' && hasLateral) set.add('Lateral');
+    if (ann.proyeccion === 'AP') set.add('AP');
+  }
+  return Array.from(set);
+}
+
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error(
+      'No se encontró la clave GEMINI_API_KEY en el servidor. Configura GEMINI_API_KEY en las variables de entorno de Netlify.'
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function extractErrorInfo(err: unknown): {
+  status?: number;
+  apiStatus?: string;
+  message: string;
+} {
+  const errObj = err as { status?: number; code?: number; message?: string };
+  let status = errObj?.status ?? errObj?.code;
+  let apiStatus: string | undefined;
+  let message = errObj?.message ?? String(err ?? 'Error desconocido');
+
+  if (typeof message === 'string') {
+    const trimmed = message.trim();
+    const jsonStart = trimmed.indexOf('{');
+    if (jsonStart !== -1) {
+      try {
+        const parsed = JSON.parse(trimmed.slice(jsonStart)) as {
+          error?: { code?: number; message?: string; status?: string };
+        };
+        if (parsed?.error?.code) status = parsed.error.code;
+        if (parsed?.error?.status) apiStatus = parsed.error.status;
+        if (parsed?.error?.message) message = parsed.error.message;
+      } catch {
+        // Keep original raw message from Google API
+      }
+    }
+  }
+
+  return { status, apiStatus, message };
+}
+
+export const handler = async (event: any) => {
+  if (event?.httpMethod === 'OPTIONS') {
+    return {
+      statusCode: 204,
+      headers: JSON_HEADERS,
+      body: '',
+    };
+  }
+
+  if (event?.httpMethod && event.httpMethod !== 'POST') {
+    return jsonResponse(405, {
+      error: 'Método no permitido. Utiliza POST para analizar una radiografía.',
+    });
+  }
+
+  try {
+    const rawEventBody = event?.body
+      ? event.isBase64Encoded
+        ? Buffer.from(event.body, 'base64').toString('utf8')
+        : String(event.body)
+      : '';
+
+    let body: AnalyzeRequestBody;
+    try {
+      body = rawEventBody ? (JSON.parse(rawEventBody) as AnalyzeRequestBody) : ({} as AnalyzeRequestBody);
+    } catch {
+      return jsonResponse(400, {
+        error: 'El cuerpo de la solicitud no contiene JSON válido.',
+      });
+    }
+
+    if (!body || !Array.isArray(body.images) || body.images.length === 0) {
+      return jsonResponse(400, {
+        error: 'Debes adjuntar al menos una radiografía neonatal para realizar la lectura sistemática.',
+      });
+    }
+
+    if (body.images.length > 10) {
+      return jsonResponse(400, {
+        error: 'Se permite un máximo de 10 imágenes (4 canales multiexposición + proyecciones adicionales).',
+      });
+    }
+
+    let totalImageBytes = 0;
+    let multiExposureCount = 0;
+    for (let i = 0; i < body.images.length; i++) {
+      const img = body.images[i];
+      const rawBase64 = typeof img?.base64Data === 'string' ? img.base64Data.trim() : '';
+      if (rawBase64.length < 64) {
+        return jsonResponse(400, {
+          error: `La imagen #${i + 1} no se cargó o no contiene datos válidos para enviar a la API. Vuelve a adjuntar la radiografía e inténtalo nuevamente.`,
+        });
+      }
+      if (img.channelNumber) multiExposureCount += 1;
+      totalImageBytes += Math.round((rawBase64.length * 3) / 4);
+    }
+
+    const ai = getGeminiClient();
+    const ctx = body.context ?? {};
+
+    const pesoNum = Number.parseFloat(ctx.pesoGramos ?? '');
+    let refVertebral = '0,7–0,8 cm por cuerpo vertebral (referencia prematuro moderado orientativa)';
+    if (Number.isFinite(pesoNum) && pesoNum > 0) {
+      if (pesoNum < 1000) {
+        refVertebral = '0,5–0,6 cm por cuerpo vertebral (prematuro extremo <1000 g)';
+      } else if (pesoNum < 2500) {
+        refVertebral = '0,7–0,8 cm por cuerpo vertebral (prematuro moderado 1000–2499 g)';
+      } else {
+        refVertebral = '0,9–1,0 cm por cuerpo vertebral (recién nacido de término ≥2500 g)';
+      }
+    }
+
+    const lateralDetected =
+      Boolean(body.hasLateral) ||
+      body.images.some((img) => /lateral|rayo\s+horizontal/i.test(img.projection || ''));
+    const originalProjectionCount =
+      typeof body.originalProjectionCount === 'number' && body.originalProjectionCount > 0
+        ? body.originalProjectionCount
+        : lateralDetected
+          ? 2
+          : 1;
+    const isSingleProjection = originalProjectionCount === 1 && !lateralDetected;
+
+    const reportedDevices = detectReportedDevices(ctx);
+    const reportedDevicesSummary =
+      reportedDevices.length > 0
+        ? reportedDevices.map((d) => d.label).join(', ')
+        : 'Ninguno marcado en el formulario (rastrear activamente toda la imagen igualmente)';
+
+    const imageManifest = body.images
+      .map((img, idx) => {
+        const channelTag = img.channelLabel
+          ? `${img.channelLabel}${img.filterSpec ? ` [${img.filterSpec}]` : ''}`
+          : `Proyección ${img.projection || 'No especificada'}`;
+        return `- Imagen ${idx + 1}: ${channelTag} · Región: ${img.region || 'Tórax y Abdomen'}`;
+      })
+      .join('\n');
+
+    const { promptBlock: directedLandmarkProtocol, activeTargets: directedTargets } =
+      buildDirectedLandmarkProtocol(ctx, lateralDetected);
+
+    const clinicalPrompt = `DATOS CLÍNICOS DEL PACIENTE NEONATAL:
+- Peso actual: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'No informado'}
+- Referencia anatómica vertebral estimada (sin calibración DICOM): ${refVertebral}
+- Edad gestacional: ${ctx.edadGestacionalSemanas ? `${ctx.edadGestacionalSemanas} semanas` : 'No informada'}
+- Días de vida: ${ctx.diasDeVida ? `${ctx.diasDeVida} días` : 'No informados'}
+- Soporte ventilatorio: ${ctx.soporteRespiratorio || 'Sin apoyo'}
+- Dispositivos reportados en el estudio: ${reportedDevicesSummary}
+- Proyecciones clínicas adquiridas: ${lateralDetected ? 'AP + Lateral' : 'AP única (sin proyección Lateral)'}
+
+INSTRUCCIONES DE SALIDA ESTRUCTURADA (EXCLUSIVAMENTE REDACCIÓN MÉDICA FORMAL — SIN MENCIONAR SOFTWARE, CANALES, FILTROS NI ALGORITMOS):
+Devuelve un único objeto JSON plano con estas 9 claves de texto siguiendo exactamente las 6 secciones del formato obligatorio:
+1. "nivel_urgencia_global": exactamente "Crítico", "Prioritario" o "Seguimiento Habitual".
+2. "proyecciones_criticas": indica únicamente la(s) proyección(es) donde existe algún hallazgo crítico o dispositivo malposicionado/subóptimo que el clínico deba revisar visualmente ("AP", "Lateral", "AP, Lateral", o "Ninguna" si no hay hallazgos críticos ni subóptimos relevantes).
+3. "alertas_criticas_seguridad": contenido Markdown de la sección **1. ALERTAS CRÍTICAS DE SEGURIDAD**. Lista con viñetas de cualquier dispositivo malposicionado/subóptimo con riesgo respiratorio/hemodinámico o fuga aérea/neumoperitoneo/atelectasia crítica. Si todo está en orden, escribe exactamente: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
+4. "contexto_y_calidad_tecnica": contenido Markdown de la sección **2. CONTEXTO CLÍNICO Y CALIDAD TÉCNICA**. Síntesis breve de antecedentes clínicos recibidos y evaluación completa del Paso 1 (proyección y región, rotación clavicular/costal, conteo de arcos costales posteriores sobre cúpula diafragmática derecha, penetración y artefactos externos superpuestos).
+5. "evaluacion_dispositivos": contenido Markdown de la sección **3. EVALUACIÓN DE DISPOSITIVOS INVASIVOS**. Tabla Markdown limpia de 4 columnas (| Dispositivo | Trayecto y Nivel Anatómico Distal | Estado de Posición | Observación / Conducta |) clasificando cada dispositivo como **[ÓPTIMA]**, **[SUBÓPTIMA]** o **[MALPOSICIONADA - ALERTA]**, cubriendo todos los dispositivos visibles y los reportados (${reportedDevicesSummary}).
+6. "hallazgos_toracicos": contenido Markdown de la sección **4. HALLAZGOS TORÁCICOS (CARDIOMEDIASTINO, PULMÓN Y PLEURA)**. Redacción médica detallada y sistemática cubriendo Paso 3 (ICT cuantitativo, morfología y definición de contornos cardíacos, timo, centralidad traqueal/mediastínica) y Paso 4 (volumen/simetría de ambos hemitórax, evaluación lóbulo por lóbulo destacando cualquier condensación/consolidación, atelectasia o neumonía basal/lóbulo inferior derecho/retrocardíaca, broncograma aéreo, signo de la silueta, Signo de la Columna en lateral si existe, ángulos costofrénicos/cardiofrénicos, espacio pleural y búsqueda de fugas aéreas).
+7. "hallazgos_abdominales_y_oseos": contenido Markdown de la sección **5. HALLAZGOS ABDOMINALES Y ÓSEOS**. Redacción médica anatómica y morfológica detallada cubriendo Paso 5 (silueta, tamaño y bordes del hígado y bazo, morfología de la cámara gástrica, distribución y calibre del patrón gaseoso intestinal, paredes de asas y signos de alarma gastrointestinal como asas fijas, neumatosis, gas portal o neumoperitoneo) y Paso 6 (clavículas, arcos costales, escápulas, húmeros, columna vertebral, densidad ósea y partes blandas torácicas/abdominales); o indicar "No aplicable: estudio limitado a tórax" en el segmento abdominal si corresponde.
+8. "impresion_diagnostica_y_correlacion": contenido Markdown de la sección **6. IMPRESIÓN DIAGNÓSTICA Y CORRELACIÓN CLÍNICA**. Conclusiones numeradas en orden de relevancia clínica integrando edad gestacional, días de vida y soporte ventilatorio, diagnósticos diferenciales principales (incluyendo toda condensación/atelectasia/neumonía focal y alteración visceral objetivada) y controles radiológicos post-ajuste sugeridos.
+9. "anotaciones_criticas_json": STRING con un JSON Array válido que incluya ÚNICAMENTE los hallazgos críticos o accionables (dispositivos malposicionados/subóptimos, fugas aéreas, condensaciones/atelectasias/neumonías lobares relevantes o signos de alarma abdominal) ubicados sobre las proyecciones originales ("AP"${lateralDetected ? ' y/o "Lateral"' : ''}). Si no hay hallazgos críticos, devuelve "[]".
+   - Formato de cada elemento: {"proyeccion": "AP"${lateralDetected ? '|"Lateral"' : ''}, "severidad": "critico"|"suboptimo", "titulo": "Etiqueta clínica breve (máx 45 caracteres)", "detalle": "Nivel vertebral / hallazgo conciso (máx 90 caracteres)", "punto_x": 0..1000, "punto_y": 0..1000, "caja": [ymin, xmin, ymax, xmax] (obligatorio para condensaciones/opacidades/atelectasias focales)}
+   - Coordenadas en escala 0..1000 de la proyección original (en AP: x<500 = lado DERECHO del paciente; x>500 = lado IZQUIERDO del paciente).`;
+
+    const fullPrompt = `IMÁGENES ADJUNTAS PARA ANÁLISIS MULTIEXPOSICIÓN INTEGRADO:
+${imageManifest}
+
+GUÍA DE INSPECCIÓN VISUAL MULTIEXPOSICIÓN Y ANATOMÍA DIRIGIDA (USO INTERNO — NO MENCIONAR CANALES NI FILTROS EN EL INFORME CLÍNICO):
+${directedLandmarkProtocol}
+
+${clinicalPrompt}`;
+
+    const parts: Array<
+      | { text: string }
+      | { inlineData: { mimeType: string; data: string } }
+    > = [];
+
+    body.images.forEach((img, idx) => {
+      const label = img.channelLabel
+        ? `IMAGEN ${idx + 1} — ${img.channelLabel}${img.filterSpec ? ` (${img.filterSpec})` : ''} · Proyección ${img.projection || 'AP'} · Región ${img.region || 'Tórax y Abdomen'}`
+        : `IMAGEN ${idx + 1} — Proyección ${img.projection || 'AP'} · Región ${img.region || 'Tórax y Abdomen'}`;
+      parts.push({ text: label });
+      parts.push({
+        inlineData: {
+          mimeType: img.mimeType || 'image/jpeg',
+          data: img.base64Data,
+        },
+      });
+    });
+
+    parts.push({ text: fullPrompt });
+
+    const modelId = FREE_MODEL_ID;
+    const modelUsed = FREE_MODEL_DISPLAY_NAME;
+    const activeThinkingLevel = ThinkingLevel.MEDIUM;
+    const activeMediaResolution = 'MEDIA_RESOLUTION_HIGH';
+
+    const response = await ai.models.generateContent({
+      model: modelId,
+      contents: { parts },
+      config: {
+        seed: 42,
+        systemInstruction: SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        responseSchema: RESPONSE_SCHEMA,
+        mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+        thinkingConfig: {
+          thinkingLevel: activeThinkingLevel,
+        },
+      },
+    });
+
+    const rawText = (response.text ?? '')
+      .trim()
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/\s*```$/, '')
+      .trim();
+
+    if (!rawText) {
+      return jsonResponse(502, {
+        error: `Google API (${modelId}) devolvió una respuesta vacía.`,
+        errorDetails: {
+          code: 502,
+          statusText: 'EMPTY_RESPONSE',
+          rawMessage: `La respuesta de ${modelId} no contenía texto JSON.`,
+          model: modelId,
+        },
+      });
+    }
+
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      (typeof parsed.evaluacion_dispositivos !== 'string' &&
+        typeof parsed.hallazgos_toracicos !== 'string')
+    ) {
+      return jsonResponse(502, {
+        error: 'La respuesta no contiene la estructura clínica esperada.',
+        errorDetails: {
+          code: 502,
+          statusText: 'INVALID_JSON_STRUCTURE',
+          rawMessage: rawText.slice(0, 400),
+          model: modelId,
+        },
+      });
+    }
+
+    const cleanField = (val: unknown, fallback: string) => {
+      const str = typeof val === 'string' && val.trim().length > 0 ? val.trim() : fallback;
+      return sanitizeCategoricalText(str);
+    };
+
+    let alertasSeguridad = cleanField(
+      parsed.alertas_criticas_seguridad,
+      'Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes.'
+    );
+    const evaluacionDispositivos = cleanField(
+      parsed.evaluacion_dispositivos,
+      CLINICAL_HUMILITY_PHRASE
+    );
+
+    // Deterministic reconciliation check: ensure no reported device is silently omitted
+    const combinedDevicesText = `${evaluacionDispositivos}\n${alertasSeguridad}`;
+    const missingDevices = reportedDevices.filter(
+      (spec) => !spec.matchPattern.test(combinedDevicesText)
+    );
+    if (missingDevices.length > 0) {
+      const missingBullets = missingDevices
+        .map(
+          (d) =>
+            `- **${d.label} — NO VISUALIZADO CON CERTEZA (VERIFICAR EN PACS):** Dispositivo reportado en antecedentes clínicos pero no distinguible con nitidez en la captura actual. Confirmar trayecto y posición distal en monitor PACS antes de modificar infusiones o fijación.`
+        )
+        .join('\n');
+      alertasSeguridad = /sin alertas cr[ií]ticas inmediatas/i.test(alertasSeguridad)
+        ? missingBullets
+        : `${alertasSeguridad}\n${missingBullets}`;
+    }
+
+    const criticalAnnotations = parseCriticalAnnotations(
+      parsed.anotaciones_criticas_json,
+      lateralDetected
+    );
+    const criticalProjections = parseCriticalProjectionsList(
+      parsed.proyecciones_criticas,
+      criticalAnnotations,
+      lateralDetected
+    );
+
+    const report = {
+      formato: 'nicu_radx_v3' as const,
+      nivel_urgencia_global: normalizeUrgency(parsed.nivel_urgencia_global),
+      alerta_proyeccion_unica: isSingleProjection,
+      mensaje_alerta_proyeccion_unica: isSingleProjection
+        ? 'Estudio de proyección única (AP en decúbito supino sin proyección lateral ni rayo horizontal).'
+        : 'Estudio radiográfico multiproyectivo (AP y Lateral).',
+      limitaciones_diagnosticas: isSingleProjection
+        ? [...MANDATORY_SINGLE_PROJECTION_LIMITATIONS]
+        : [],
+      proyecciones_y_calibracion: `${
+        lateralDetected ? 'Proyección AP + Lateral' : 'Proyección AP única'
+      } · Referencia vertebral estimada: ${refVertebral}`,
+      proyecciones_criticas: criticalProjections,
+      alertas_criticas_seguridad: alertasSeguridad,
+      contexto_y_calidad_tecnica: cleanField(
+        parsed.contexto_y_calidad_tecnica,
+        CLINICAL_HUMILITY_PHRASE
+      ),
+      evaluacion_dispositivos: evaluacionDispositivos,
+      hallazgos_toracicos: cleanField(
+        parsed.hallazgos_toracicos,
+        CLINICAL_HUMILITY_PHRASE
+      ),
+      hallazgos_abdominales_y_oseos: cleanField(
+        parsed.hallazgos_abdominales_y_oseos,
+        'No aplicable: estudio limitado a tórax.'
+      ),
+      impresion_diagnostica_y_correlacion: cleanField(
+        parsed.impresion_diagnostica_y_correlacion,
+        CLINICAL_HUMILITY_PHRASE
+      ),
+      anotaciones_criticas: criticalAnnotations,
+      descargo_clinico:
+        'Informe de apoyo a la lectura sistemática radiológica neonatal generado en NICU-RADx (Suite NICU-APPS · Mat. C. Solar, UPC Neonatal CASR). No reemplaza la evaluación clínica directa, la auscultación ni el dictamen definitivo en monitor diagnóstico PACS.',
+    };
+
+    return jsonResponse(200, {
+      report,
+      meta: {
+        modelUsed,
+        modelId,
+        imagesSent: body.images.length,
+        imageTransmissionOk: totalImageBytes > 0,
+        totalImageKB: Math.max(1, Math.round(totalImageBytes / 1024)),
+        resizedCount: body.images.filter((i) => i.wasResized).length,
+        multiExposureChannels: multiExposureCount,
+        lateralIncluded: lateralDetected,
+        thinkingLevel: activeThinkingLevel,
+        mediaResolution: activeMediaResolution,
+        annotationsCount: criticalAnnotations.length,
+        pythonPixelAudit: false,
+        directedLandmarks: directedTargets,
+      },
+    });
+  } catch (error: unknown) {
+    const { status, apiStatus, message } = extractErrorInfo(error);
+    const httpStatus =
+      typeof status === 'number' && status >= 400 && status <= 599 ? status : 500;
+    const codeHeader = [status ?? httpStatus, apiStatus].filter(Boolean).join(' ');
+
+    return jsonResponse(httpStatus, {
+      error: `[Google API ${codeHeader}] ${message}`,
+      errorDetails: {
+        code: status ?? httpStatus,
+        statusText: apiStatus ?? null,
+        rawMessage: message,
+        model: FREE_MODEL_ID,
+      },
+    });
+  }
+};

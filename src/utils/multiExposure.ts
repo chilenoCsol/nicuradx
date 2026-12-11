@@ -4,8 +4,8 @@ import type {
   MultiExposureChannel,
 } from '../types/radiology';
 
-const MAX_WIDTH_PX = 2048;
-const JPEG_QUALITY = 0.95;
+const MAX_WIDTH_PX = 1400;
+const JPEG_QUALITY = 0.85;
 
 interface ChannelMeta {
   channelNumber: 1 | 2 | 3 | 4;

@@ -27,7 +27,6 @@ import {
   type SavedStudyRecord,
 } from './types/radiology';
 import {
-  generateDirectedLandmarkZooms,
   generateMultiExposureChannels,
   prepareStandardHighQualityProjection,
 } from './utils/multiExposure';
@@ -202,27 +201,25 @@ export function App() {
         );
         const hasLateral = Boolean(lateralImg);
 
-        // Silent high-resolution radiological preparation for maximum reading accuracy
-        const [generatedChannels, generatedZooms] = await Promise.all([
+        // Prepare 4 AP multi-exposure channels + Lateral/secondary projections (JPEG 85%, max 1400px)
+        const [generatedChannels, preparedSecondary] = await Promise.all([
           generateMultiExposureChannels(primaryAp.dataUrl),
-          generateDirectedLandmarkZooms(primaryAp.dataUrl, targetContext, lateralImg?.dataUrl),
+          Promise.all(
+            secondaryImages.map(async (img) => {
+              const processed = await prepareStandardHighQualityProjection(img.dataUrl);
+              return {
+                base64Data: processed.base64Data,
+                mimeType: processed.mimeType,
+                width: processed.width,
+                height: processed.height,
+                wasResized: processed.wasResized,
+                projection: img.projection,
+                region: img.region,
+                name: img.name,
+              };
+            })
+          ),
         ]);
-
-        const preparedSecondary = await Promise.all(
-          secondaryImages.map(async (img) => {
-            const processed = await prepareStandardHighQualityProjection(img.dataUrl);
-            return {
-              base64Data: processed.base64Data,
-              mimeType: processed.mimeType,
-              width: processed.width,
-              height: processed.height,
-              wasResized: processed.wasResized,
-              projection: img.projection,
-              region: img.region,
-              name: img.name,
-            };
-          })
-        );
 
         const preparedImages = [
           ...generatedChannels.map((ch) => ({
@@ -241,27 +238,11 @@ export function App() {
           ...preparedSecondary,
         ];
 
-        const directedZoomImages = generatedZooms
-          .filter((z) => Boolean(z.base64Data))
-          .map((z) => ({
-            id: z.id,
-            title: z.title,
-            magnification: z.magnification,
-            modality: z.modality,
-            projection: z.projection,
-            triggerReason: z.triggerReason,
-            landmarksTargeted: z.landmarksTargeted,
-            cropBox: z.cropBox,
-            base64Data: z.base64Data as string,
-            mimeType: 'image/jpeg',
-          }));
-
         const response = await fetch('/api/analyze-radiograph', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             images: preparedImages,
-            directedZoomImages,
             originalProjectionCount: targetImages.length,
             hasLateral,
             context: targetContext,
@@ -273,10 +254,25 @@ export function App() {
         try {
           payload = rawBody ? (JSON.parse(rawBody) as typeof payload) : {};
         } catch {
+          if (!response.ok) {
+            const snippet = rawBody.trim().slice(0, 260);
+            throw new Error(
+              snippet
+                ? `Error HTTP ${response.status}: ${snippet}`
+                : `Error HTTP ${response.status} al comunicarse con el servicio de análisis radiológico.`
+            );
+          }
           throw new Error('No se pudo procesar la respuesta del servicio de análisis radiológico.');
         }
 
-        if (!response.ok || !payload.report) {
+        if (!response.ok) {
+          throw new Error(
+            payload.error ||
+              `Error HTTP ${response.status}: No se pudo completar la lectura radiológica en este momento.`
+          );
+        }
+
+        if (!payload.report) {
           throw new Error(
             payload.error || 'No se pudo completar la lectura radiológica en este momento.'
           );
