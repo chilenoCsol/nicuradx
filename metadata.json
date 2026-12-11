@@ -1,0 +1,8 @@
+{
+  "name": "free NeoX-Assist Neonatal Radiology",
+  "description": "Expert AI system for structured, objective, and physiologically integrated reading of neonatal chest and abdominal radiographs in intensive care.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
