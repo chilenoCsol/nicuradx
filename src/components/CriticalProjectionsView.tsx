@@ -151,12 +151,12 @@ export const CriticalProjectionsView: React.FC<CriticalProjectionsViewProps> = (
               onClick={() => openLightbox(item)}
               className="relative bg-[#080B0A] flex items-center justify-center cursor-zoom-in overflow-hidden"
             >
-              <div className="relative w-full">
+              <div className="relative inline-block max-w-full">
                 <img
                   src={item.dataUrl}
                   alt={item.label}
                   referrerPolicy="no-referrer"
-                  className="w-full h-auto max-h-[420px] object-contain mx-auto block"
+                  className="block max-h-[420px] max-w-full w-auto h-auto mx-auto"
                 />
                 {showMarkers && <AnnotationOverlay annotations={item.annotations} />}
               </div>

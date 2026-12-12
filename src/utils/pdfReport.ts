@@ -24,6 +24,33 @@ export interface PdfExportOptions {
 
 const EMBLEM_LOGO_URL = '/assets/aistudio/1796885413315_88663498.jpg';
 const WORDMARK_LOGO_URL = '/assets/aistudio/1796995286753_349cca53.jpg';
+const PT_TO_MM = 0.352778;
+
+/**
+ * Normalizes any Unicode symbols outside WinAnsi / Latin-1 into clean ASCII/Latin-1
+ * equivalents so jsPDF built-in fonts NEVER switch into broken wide-char spacing
+ * or corrupt characters like "≈" -> '"d' and overflow margins.
+ */
+function sanitizePdfText(raw: string): string {
+  return (raw || '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[≈≃≅]/g, '~')
+    .replace(/≤/g, '<=')
+    .replace(/≥/g, '>=')
+    .replace(/[→➜➔]/g, '->')
+    .replace(/←/g, '<-')
+    .replace(/↔/g, '<->')
+    .replace(/[—–−]/g, '-')
+    .replace(/[“”«»]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/…/g, '...')
+    .replace(/×/g, 'x')
+    .replace(/[•▪▸●]/g, '-')
+    .replace(/[^\t\n\r\x20-\x7E\xA0-\xFF]/g, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
 
 function loadImageElement(src: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
@@ -92,16 +119,28 @@ async function renderAnnotatedProjectionCanvas(
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: mode === 'bw' });
   if (!ctx) return null;
 
   ctx.fillStyle = '#0A0D0C';
   ctx.fillRect(0, 0, w, h);
-  if (mode === 'bw') {
-    ctx.filter = 'grayscale(100%)';
-  }
   ctx.drawImage(img, 0, 0, w, h);
-  ctx.filter = 'none';
+
+  if (mode === 'bw') {
+    try {
+      const imageData = ctx.getImageData(0, 0, w, h);
+      const d = imageData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+        d[i] = lum;
+        d[i + 1] = lum;
+        d[i + 2] = lum;
+      }
+      ctx.putImageData(imageData, 0, 0);
+    } catch {
+      // Ignore fallback
+    }
+  }
 
   // Draw numbered critical markers & optional dashed area highlights
   source.annotations.forEach((ann, idx) => {
@@ -129,7 +168,7 @@ async function renderAnnotatedProjectionCanvas(
       ctx.save();
       ctx.beginPath();
       ctx.setLineDash([8, 6]);
-      ctx.lineWidth = Math.max(2.5, w * 0.003);
+      ctx.lineWidth = Math.max(2.5, w * 0.0032);
       ctx.strokeStyle = strokeColor;
       ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
       ctx.stroke();
@@ -188,19 +227,34 @@ async function renderAnnotatedProjectionCanvas(
 }
 
 function stripMarkdownSyntax(text: string): string {
-  return text
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\*([^*]+)\*/g, '$1')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/^#{1,4}\s+/gm, '')
-    .trim();
+  return sanitizePdfText(
+    (text || '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/\*([^*]+)\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/^#{1,4}\s+/gm, '')
+  );
 }
 
 interface ParsedSectionChunk {
   kind: 'paragraph' | 'bullet' | 'numbered' | 'table';
   text?: string;
+  leadLabel?: string;
+  bodyText?: string;
   headers?: string[];
   rows?: string[][];
+}
+
+function extractLeadLabel(cleanText: string): { leadLabel?: string; bodyText: string } {
+  const colonIdx = cleanText.indexOf(':');
+  if (colonIdx > 2 && colonIdx <= 64) {
+    const candidate = cleanText.slice(0, colonIdx).trim();
+    const rest = cleanText.slice(colonIdx + 1).trim();
+    if (rest.length > 0 && !/[.!?]/.test(candidate)) {
+      return { leadLabel: `${candidate}:`, bodyText: rest };
+    }
+  }
+  return { bodyText: cleanText };
 }
 
 function parseMarkdownForPdf(md: string): ParsedSectionChunk[] {
@@ -248,26 +302,38 @@ function parseMarkdownForPdf(md: string): ParsedSectionChunk[] {
     }
 
     if (/^[-*•]\s+/.test(line)) {
+      const clean = stripMarkdownSyntax(line.replace(/^[-*•]\s+/, ''));
+      const { leadLabel, bodyText } = extractLeadLabel(clean);
       chunks.push({
         kind: 'bullet',
-        text: stripMarkdownSyntax(line.replace(/^[-*•]\s+/, '')),
+        text: clean,
+        leadLabel,
+        bodyText,
       });
       i += 1;
       continue;
     }
 
     if (/^\d+[.)]\s+/.test(line)) {
+      const clean = stripMarkdownSyntax(line);
+      const { leadLabel, bodyText } = extractLeadLabel(clean);
       chunks.push({
         kind: 'numbered',
-        text: stripMarkdownSyntax(line),
+        text: clean,
+        leadLabel,
+        bodyText,
       });
       i += 1;
       continue;
     }
 
+    const clean = stripMarkdownSyntax(line);
+    const { leadLabel, bodyText } = extractLeadLabel(clean);
     chunks.push({
       kind: 'paragraph',
-      text: stripMarkdownSyntax(line),
+      text: clean,
+      leadLabel,
+      bodyText,
     });
     i += 1;
   }
@@ -284,37 +350,47 @@ export async function generateInstitutionalPdf({
 }: PdfExportOptions): Promise<void> {
   const isColor = mode === 'color';
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const pageW = doc.internal.pageSize.getWidth();
-  const pageH = doc.internal.pageSize.getHeight();
+  const pageW = doc.internal.pageSize.getWidth(); // 210 mm
+  const pageH = doc.internal.pageSize.getHeight(); // 297 mm
   const marginX = 16;
-  const contentW = pageW - marginX * 2;
-  const bottomLimit = pageH - 22;
+  const topMargin = 16;
+  const contentW = pageW - marginX * 2; // 178 mm
+  const bottomLimit = pageH - 22; // 275 mm
 
-  // Color palette matching NICU-APPS institutional identity
   type Rgb = [number, number, number];
   const palette: Record<
     | 'primary'
     | 'navy'
     | 'mintBg'
     | 'mintBorder'
+    | 'softBg'
     | 'ink'
     | 'muted'
     | 'hairline'
     | 'alertBg'
     | 'alertBorder'
-    | 'alertText',
+    | 'alertAccent'
+    | 'alertText'
+    | 'amberBg'
+    | 'amberBorder'
+    | 'amberText',
     Rgb
   > = {
     primary: isColor ? [20, 108, 83] : [24, 24, 27],
     navy: isColor ? [30, 58, 95] : [39, 39, 42],
     mintBg: isColor ? [237, 246, 242] : [244, 244, 245],
     mintBorder: isColor ? [185, 226, 209] : [212, 212, 216],
+    softBg: [248, 250, 249],
     ink: [20, 30, 27],
-    muted: [90, 107, 100],
-    hairline: [222, 230, 226],
-    alertBg: isColor ? [254, 242, 242] : [244, 244, 245],
-    alertBorder: isColor ? [244, 174, 184] : [161, 161, 170],
-    alertText: isColor ? [159, 18, 57] : [24, 24, 27],
+    muted: [88, 104, 98],
+    hairline: [220, 229, 225],
+    alertBg: isColor ? [254, 243, 244] : [245, 245, 246],
+    alertBorder: isColor ? [240, 178, 188] : [165, 165, 172],
+    alertAccent: isColor ? [190, 18, 60] : [39, 39, 42],
+    alertText: isColor ? [136, 19, 55] : [24, 24, 27],
+    amberBg: isColor ? [255, 251, 235] : [247, 247, 248],
+    amberBorder: isColor ? [245, 208, 130] : [200, 200, 206],
+    amberText: isColor ? [146, 64, 14] : [63, 63, 70],
   };
 
   const [emblemImg, wordmarkImg] = await Promise.all([
@@ -322,13 +398,60 @@ export async function generateInstitutionalPdf({
     imageUrlToJpegDataUrl(WORDMARK_LOGO_URL, !isColor),
   ]);
 
-  let y = 15;
+  let y = topMargin;
 
   const ensureSpace = (neededMm: number) => {
     if (y + neededMm > bottomLimit) {
       doc.addPage();
-      y = 18;
+      y = topMargin + 2;
+      return true;
     }
+    return false;
+  };
+
+  /** Always sets the exact font & size BEFORE measuring line wraps! */
+  const measureWrappedLines = (
+    text: string,
+    maxWidthMm: number,
+    font: 'helvetica' | 'times',
+    style: 'normal' | 'bold' | 'italic',
+    fontSizePt: number
+  ): string[] => {
+    doc.setFont(font, style);
+    doc.setFontSize(fontSizePt);
+    const clean = sanitizePdfText(text);
+    if (!clean) return [];
+    return doc.splitTextToSize(clean, Math.max(12, maxWidthMm)) as string[];
+  };
+
+  /** Renders lines one by one with automatic page breaks and guaranteed right-margin containment. */
+  const drawLinesPaginated = (
+    lines: string[],
+    x: number,
+    font: 'helvetica' | 'times',
+    style: 'normal' | 'bold',
+    fontSizePt: number,
+    color: Rgb,
+    lineFactor = 1.38,
+    bulletDot?: { x: number; color: Rgb }
+  ) => {
+    const lineStepMm = fontSizePt * PT_TO_MM * lineFactor;
+    doc.setFont(font, style);
+    doc.setFontSize(fontSizePt);
+    doc.setTextColor(...color);
+
+    lines.forEach((line, idx) => {
+      ensureSpace(lineStepMm + 1);
+      doc.setFont(font, style);
+      doc.setFontSize(fontSizePt);
+      doc.setTextColor(...color);
+      if (idx === 0 && bulletDot) {
+        doc.setFillColor(...bulletDot.color);
+        doc.circle(bulletDot.x, y - 1.15, 0.72, 'F');
+      }
+      doc.text(line, x, y);
+      y += lineStepMm;
+    });
   };
 
   // === INSTITUTIONAL HEADER ===
@@ -339,17 +462,22 @@ export async function generateInstitutionalPdf({
     doc.addImage(emblemImg.dataUrl, 'JPEG', marginX, y - 1.2, embW, embH);
     titleX = marginX + embW + 3.5;
   }
+
   doc.setFont('times', 'bold');
   doc.setFontSize(17);
   doc.setTextColor(...palette.ink);
-  doc.text('NICU-RADx', titleX, y + 5.2);
+  doc.text('NICU-RADx', titleX, y + 5.0);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.8);
+  doc.setFontSize(8.6);
   doc.setTextColor(...palette.muted);
-  doc.text('Informe Radiológico Neonatal · Unidad de Paciente Crítico Neonatal', titleX, y + 10.2);
+  doc.text(
+    sanitizePdfText('Informe Radiológico Neonatal · Unidad de Paciente Crítico Neonatal'),
+    titleX,
+    y + 10.2
+  );
 
-  // Right-aligned metadata
+  // Right-aligned priority & timestamp
   const urgency = isNicuRadxReport(report)
     ? report.nivel_urgencia_global
     : isMultiExposureReport(report)
@@ -357,20 +485,27 @@ export async function generateInstitutionalPdf({
       : report.conducta_y_sugerencias_accionables.nivel_urgencia_global;
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8.6);
   if (urgency === 'Crítico') {
-    doc.setTextColor(...palette.alertText);
+    doc.setTextColor(...palette.alertAccent);
+  } else if (urgency === 'Prioritario') {
+    doc.setTextColor(...palette.amberText);
   } else {
     doc.setTextColor(...palette.primary);
   }
-  doc.text(`Prioridad: ${urgency}`, pageW - marginX, y + 4.8, { align: 'right' });
+  doc.text(sanitizePdfText(`Prioridad: ${urgency}`), pageW - marginX, y + 4.8, {
+    align: 'right',
+  });
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(...palette.muted);
-  doc.text(timestamp || new Date().toLocaleString('es-CL'), pageW - marginX, y + 9.8, {
-    align: 'right',
-  });
+  doc.text(
+    sanitizePdfText(timestamp || new Date().toLocaleString('es-CL')),
+    pageW - marginX,
+    y + 9.8,
+    { align: 'right' }
+  );
 
   y += 16.5;
   doc.setDrawColor(...palette.primary);
@@ -378,145 +513,312 @@ export async function generateInstitutionalPdf({
   doc.line(marginX, y, pageW - marginX, y);
   y += 4;
 
-  // Attribution & Patient Clinical Bar
+  // === ATTRIBUTION & PATIENT CLINICAL BAR ===
+  const patientFacts = sanitizePdfText(
+    [
+      context.pesoGramos ? `Peso: ${context.pesoGramos} g` : null,
+      context.edadGestacionalSemanas ? `EG: ${context.edadGestacionalSemanas} sem` : null,
+      context.diasDeVida ? `Edad: ${context.diasDeVida} días` : null,
+      `Soporte: ${context.soporteRespiratorio || 'Sin apoyo'}`,
+    ]
+      .filter(Boolean)
+      .join('  ·  ')
+  );
+
+  const patientLines = measureWrappedLines(patientFacts, contentW - 8, 'helvetica', 'normal', 8.4);
+  const barH = 7.5 + Math.max(1, patientLines.length) * 4.2 + 2;
+
   doc.setFillColor(...palette.mintBg);
   doc.setDrawColor(...palette.mintBorder);
-  doc.setLineWidth(0.25);
-  doc.roundedRect(marginX, y, contentW, 13.5, 2, 2, 'FD');
+  doc.setLineWidth(0.28);
+  doc.roundedRect(marginX, y, contentW, barH, 2, 2, 'FD');
 
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(7.6);
+  doc.setFontSize(7.5);
   doc.setTextColor(...palette.primary);
-  doc.text('SUITE NICU-APPS · UPC NEONATAL CASR · MAT. C. SOLAR', marginX + 3.5, y + 4.8);
-
-  const patientFacts = [
-    context.pesoGramos ? `Peso: ${context.pesoGramos} g` : null,
-    context.edadGestacionalSemanas ? `EG: ${context.edadGestacionalSemanas} sem` : null,
-    context.diasDeVida ? `Edad: ${context.diasDeVida} días` : null,
-    `Soporte: ${context.soporteRespiratorio || 'Sin apoyo'}`,
-  ]
-    .filter(Boolean)
-    .join('   ·   ');
+  doc.text('SUITE NICU-APPS · UPC NEONATAL CASR · MAT. C. SOLAR', marginX + 4, y + 4.8);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.4);
   doc.setTextColor(...palette.ink);
-  doc.text(patientFacts, marginX + 3.5, y + 10.3);
+  patientLines.forEach((ln, idx) => {
+    doc.text(ln, marginX + 4, y + 10.0 + idx * 4.2);
+  });
 
-  y += 19;
+  y += barH + 3.2;
 
-  // Helper to render structured sections
+  // === DISCREET STANDARD ENGINE NOTICE BAR ===
+  const engineNotice =
+    'Lectura generada con motor estándar gratuito (gemini-4-hydrogen) - confirmar hallazgos sutiles y posiciones de catéteres directamente en monitor PACS.';
+  const noticeLines = measureWrappedLines(engineNotice, contentW - 8, 'helvetica', 'normal', 7.6);
+  const noticeLineStep = 7.6 * PT_TO_MM * 1.38;
+  const noticeBoxH = noticeLines.length * noticeLineStep + 4.2;
+
+  doc.setFillColor(...palette.amberBg);
+  doc.setDrawColor(...palette.amberBorder);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(marginX, y, contentW, noticeBoxH, 1.6, 1.6, 'FD');
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.6);
+  doc.setTextColor(...palette.amberText);
+  noticeLines.forEach((ln, idx) => {
+    doc.text(ln, marginX + 4, y + 4.3 + idx * noticeLineStep);
+  });
+
+  y += noticeBoxH + 6;
+
+  // === SECTION RENDERER ===
+  const renderSectionHeading = (title: string, isCritical = false) => {
+    ensureSpace(16);
+    doc.setFont('times', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(...(isCritical ? palette.alertAccent : palette.navy));
+    doc.text(sanitizePdfText(title), marginX, y);
+    y += 2;
+    doc.setDrawColor(...(isCritical ? palette.alertBorder : palette.hairline));
+    doc.setLineWidth(0.32);
+    doc.line(marginX, y, pageW - marginX, y);
+    y += 5;
+  };
+
+  const renderCriticalAlertBox = (chunks: ParsedSectionChunk[]) => {
+    const fontSize = 8.6;
+    const lineFactor = 1.4;
+    const lineStep = fontSize * PT_TO_MM * lineFactor;
+    const boxPadX = 5;
+    const bulletIndent = 4;
+    const textMaxW = contentW - boxPadX * 2 - bulletIndent - 1;
+
+    // Pre-measure every item cleanly with exact font set
+    const measuredItems = chunks
+      .map((c) => {
+        const text = c.text ?? '';
+        const isBullet = c.kind === 'bullet';
+        const wrapped = measureWrappedLines(
+          text,
+          isBullet ? textMaxW : contentW - boxPadX * 2 - 1,
+          'helvetica',
+          'normal',
+          fontSize
+        );
+        return { isBullet, wrapped };
+      })
+      .filter((item) => item.wrapped.length > 0);
+
+    if (measuredItems.length === 0) return;
+
+    const itemGap = 2.4;
+    const totalLines = measuredItems.reduce((acc, it) => acc + it.wrapped.length, 0);
+    const totalBoxH =
+      totalLines * lineStep + Math.max(0, measuredItems.length - 1) * itemGap + 7.5;
+
+    // If the box fits on a single page, keep it intact inside one crisp bordered alert container
+    if (totalBoxH <= bottomLimit - topMargin - 10) {
+      ensureSpace(totalBoxH + 4);
+      const boxTop = y - 1.5;
+
+      doc.setFillColor(...palette.alertBg);
+      doc.setDrawColor(...palette.alertBorder);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(marginX, boxTop, contentW, totalBoxH, 2, 2, 'FD');
+
+      // Clean left clinical accent bar
+      doc.setFillColor(...palette.alertAccent);
+      doc.rect(marginX, boxTop + 0.6, 1.4, totalBoxH - 1.2, 'F');
+
+      let cursorY = boxTop + 5.2;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(fontSize);
+
+      measuredItems.forEach((item, idx) => {
+        item.wrapped.forEach((line, lIdx) => {
+          if (item.isBullet && lIdx === 0) {
+            doc.setFillColor(...palette.alertAccent);
+            doc.circle(marginX + boxPadX + 1.2, cursorY - 1.15, 0.72, 'F');
+          }
+          doc.setTextColor(...palette.alertText);
+          doc.text(line, marginX + boxPadX + (item.isBullet ? bulletIndent : 0), cursorY);
+          cursorY += lineStep;
+        });
+        if (idx < measuredItems.length - 1) {
+          cursorY += itemGap;
+        }
+      });
+
+      y = boxTop + totalBoxH + 5;
+      return;
+    }
+
+    // Fallback for unusually long alert sections: render item-by-item in bordered cards so it paginates cleanly
+    measuredItems.forEach((item) => {
+      const cardH = item.wrapped.length * lineStep + 6;
+      ensureSpace(cardH + 2.5);
+      const cardTop = y - 1;
+      doc.setFillColor(...palette.alertBg);
+      doc.setDrawColor(...palette.alertBorder);
+      doc.setLineWidth(0.28);
+      doc.roundedRect(marginX, cardTop, contentW, cardH, 1.6, 1.6, 'FD');
+      doc.setFillColor(...palette.alertAccent);
+      doc.rect(marginX, cardTop + 0.5, 1.3, cardH - 1, 'F');
+
+      let cursorY = cardTop + 4.6;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(fontSize);
+      item.wrapped.forEach((line, lIdx) => {
+        if (item.isBullet && lIdx === 0) {
+          doc.setFillColor(...palette.alertAccent);
+          doc.circle(marginX + boxPadX + 1.2, cursorY - 1.15, 0.72, 'F');
+        }
+        doc.setTextColor(...palette.alertText);
+        doc.text(line, marginX + boxPadX + (item.isBullet ? bulletIndent : 0), cursorY);
+        cursorY += lineStep;
+      });
+      y = cardTop + cardH + 2.5;
+    });
+    y += 3;
+  };
+
+  const renderTable = (headers: string[], rows: string[][]) => {
+    const colCount = headers.length;
+    const colWidths =
+      colCount === 4
+        ? [contentW * 0.2, contentW * 0.28, contentW * 0.21, contentW * 0.31]
+        : Array.from({ length: colCount }, () => contentW / colCount);
+    const cellPadX = 2.2;
+    const headerFontSize = 7.8;
+    const cellFontSize = 8.0;
+    const cellLineStep = cellFontSize * PT_TO_MM * 1.34;
+
+    const drawTableHeader = () => {
+      const headerWrapped = headers.map((h, idx) =>
+        measureWrappedLines(h, colWidths[idx] - cellPadX * 2, 'helvetica', 'bold', headerFontSize)
+      );
+      const maxHeadLines = Math.max(1, ...headerWrapped.map((l) => l.length));
+      const headH = maxHeadLines * (headerFontSize * PT_TO_MM * 1.3) + 3.6;
+
+      ensureSpace(headH + 8);
+      const topY = y - 3.0;
+      doc.setFillColor(...palette.mintBg);
+      doc.setDrawColor(...palette.mintBorder);
+      doc.setLineWidth(0.25);
+      doc.rect(marginX, topY, contentW, headH, 'FD');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(headerFontSize);
+      doc.setTextColor(...palette.ink);
+      let cx = marginX;
+      headerWrapped.forEach((linesArr, idx) => {
+        linesArr.forEach((ln, lIdx) => {
+          doc.text(ln, cx + cellPadX, topY + 3.8 + lIdx * (headerFontSize * PT_TO_MM * 1.3));
+        });
+        cx += colWidths[idx];
+      });
+      y = topY + headH;
+    };
+
+    drawTableHeader();
+
+    rows.forEach((row, rIdx) => {
+      // Measure EVERY cell with the exact font style it will be rendered with (col 0 = bold, others = normal)
+      const cellLines = headers.map((_, idx) => {
+        const val = row[idx] || '-';
+        return measureWrappedLines(
+          val,
+          colWidths[idx] - cellPadX * 2,
+          'helvetica',
+          idx === 0 ? 'bold' : 'normal',
+          cellFontSize
+        );
+      });
+      const maxLines = Math.max(1, ...cellLines.map((l) => l.length));
+      const rowH = maxLines * cellLineStep + 3.6;
+
+      if (y + rowH > bottomLimit) {
+        doc.addPage();
+        y = topMargin + 4;
+        drawTableHeader();
+      }
+
+      if (rIdx % 2 === 1) {
+        doc.setFillColor(...palette.softBg);
+        doc.rect(marginX, y, contentW, rowH, 'F');
+      }
+
+      let rx = marginX;
+      cellLines.forEach((linesArr, idx) => {
+        const isStatusCol = idx === 2;
+        const cellTextJoined = linesArr.join(' ');
+        const isAlertStatus =
+          isStatusCol && /malposic|alerta|cr[ií]tic/i.test(cellTextJoined);
+        const isSuboptimalStatus =
+          isStatusCol && /sub[oó]ptim|perif[eé]ric/i.test(cellTextJoined);
+
+        doc.setFont('helvetica', idx === 0 || isAlertStatus ? 'bold' : 'normal');
+        doc.setFontSize(cellFontSize);
+        if (isAlertStatus) {
+          doc.setTextColor(...palette.alertAccent);
+        } else if (isSuboptimalStatus) {
+          doc.setTextColor(...palette.amberText);
+        } else {
+          doc.setTextColor(...palette.ink);
+        }
+
+        linesArr.forEach((ln, lIdx) => {
+          doc.text(ln, rx + cellPadX, y + 3.6 + lIdx * cellLineStep);
+        });
+        rx += colWidths[idx];
+      });
+
+      doc.setDrawColor(...palette.hairline);
+      doc.setLineWidth(0.2);
+      doc.line(marginX, y + rowH, pageW - marginX, y + rowH);
+      y += rowH;
+    });
+
+    y += 4.5;
+  };
+
   const renderSection = (title: string, markdown: string, isCriticalAlertBox = false) => {
     const chunks = parseMarkdownForPdf(markdown);
     if (chunks.length === 0) return;
 
-    ensureSpace(16);
-
-    // Section heading
-    doc.setFont('times', 'bold');
-    doc.setFontSize(11);
-    doc.setTextColor(...(isCriticalAlertBox ? palette.alertText : palette.navy));
-    doc.text(title, marginX, y);
-    y += 2;
-    doc.setDrawColor(...(isCriticalAlertBox ? palette.alertBorder : palette.hairline));
-    doc.setLineWidth(0.3);
-    doc.line(marginX, y, pageW - marginX, y);
-    y += 4.5;
+    renderSectionHeading(title, isCriticalAlertBox);
 
     if (isCriticalAlertBox) {
-      const combinedText = chunks
-        .map((c) => (c.kind === 'bullet' ? `• ${c.text}` : c.text ?? ''))
-        .join('\n');
-      const wrapped = doc.splitTextToSize(combinedText, contentW - 8) as string[];
-      const boxH = wrapped.length * 4.3 + 6;
-      ensureSpace(boxH + 4);
-      doc.setFillColor(...palette.alertBg);
-      doc.setDrawColor(...palette.alertBorder);
-      doc.setLineWidth(0.3);
-      doc.roundedRect(marginX, y - 1, contentW, boxH, 1.8, 1.8, 'FD');
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8.8);
-      doc.setTextColor(...palette.alertText);
-      doc.text(wrapped, marginX + 4, y + 3.8, { lineHeightFactor: 1.35 });
-      y += boxH + 5;
+      renderCriticalAlertBox(chunks);
       return;
     }
 
+    const bodyFontSize = 8.7;
+    const lineFactor = 1.4;
+
     for (const chunk of chunks) {
       if (chunk.kind === 'table' && chunk.headers && chunk.rows) {
-        const colCount = chunk.headers.length;
-        const colWidths =
-          colCount === 4
-            ? [contentW * 0.2, contentW * 0.29, contentW * 0.21, contentW * 0.3]
-            : Array.from({ length: colCount }, () => contentW / colCount);
-
-        ensureSpace(12);
-        // Header row
-        doc.setFillColor(...palette.mintBg);
-        doc.rect(marginX, y - 3.2, contentW, 6.5, 'F');
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7.8);
-        doc.setTextColor(...palette.ink);
-        let cx = marginX;
-        chunk.headers.forEach((h, idx) => {
-          doc.text(h, cx + 1.8, y + 1.1, { maxWidth: colWidths[idx] - 3 });
-          cx += colWidths[idx];
-        });
-        y += 5;
-
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8.1);
-        for (const row of chunk.rows) {
-          const cellLines = row.map(
-            (cell, idx) => doc.splitTextToSize(cell || '—', colWidths[idx] - 3.2) as string[]
-          );
-          const maxLines = Math.max(1, ...cellLines.map((l) => l.length));
-          const rowH = maxLines * 3.8 + 3;
-          ensureSpace(rowH + 2);
-
-          let rx = marginX;
-          cellLines.forEach((linesArr, idx) => {
-            doc.setFont('helvetica', idx === 0 ? 'bold' : 'normal');
-            doc.setTextColor(...palette.ink);
-            doc.text(linesArr, rx + 1.8, y + 2.2, { lineHeightFactor: 1.28 });
-            rx += colWidths[idx];
-          });
-
-          doc.setDrawColor(...palette.hairline);
-          doc.setLineWidth(0.2);
-          doc.line(marginX, y + rowH - 0.8, pageW - marginX, y + rowH - 0.8);
-          y += rowH;
-        }
-        y += 3.5;
+        renderTable(chunk.headers, chunk.rows);
       } else if (chunk.kind === 'bullet' && chunk.text) {
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8.8);
-        doc.setTextColor(...palette.ink);
-        const wrapped = doc.splitTextToSize(`•  ${chunk.text}`, contentW - 3) as string[];
-        ensureSpace(wrapped.length * 4.2 + 2);
-        doc.text(wrapped, marginX + 2, y, { lineHeightFactor: 1.35 });
-        y += wrapped.length * 4.2 + 1.5;
+        const indentX = marginX + 5.5;
+        const maxW = contentW - 5.5;
+        const wrapped = measureWrappedLines(chunk.text, maxW, 'helvetica', 'normal', bodyFontSize);
+        drawLinesPaginated(wrapped, indentX, 'helvetica', 'normal', bodyFontSize, palette.ink, lineFactor, {
+          x: marginX + 2.1,
+          color: palette.primary,
+        });
+        y += 2.0;
       } else if (chunk.kind === 'numbered' && chunk.text) {
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8.8);
-        doc.setTextColor(...palette.ink);
-        const wrapped = doc.splitTextToSize(chunk.text, contentW - 2) as string[];
-        ensureSpace(wrapped.length * 4.2 + 2);
-        doc.text(wrapped, marginX + 1, y, { lineHeightFactor: 1.35 });
-        y += wrapped.length * 4.2 + 1.8;
+        const indentX = marginX + 1.5;
+        const maxW = contentW - 1.5;
+        const wrapped = measureWrappedLines(chunk.text, maxW, 'helvetica', 'normal', bodyFontSize);
+        drawLinesPaginated(wrapped, indentX, 'helvetica', 'normal', bodyFontSize, palette.ink, lineFactor);
+        y += 2.2;
       } else if (chunk.text) {
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(8.8);
-        doc.setTextColor(...palette.ink);
-        const wrapped = doc.splitTextToSize(chunk.text, contentW) as string[];
-        ensureSpace(wrapped.length * 4.2 + 2);
-        doc.text(wrapped, marginX, y, { lineHeightFactor: 1.35 });
-        y += wrapped.length * 4.2 + 2;
+        const wrapped = measureWrappedLines(chunk.text, contentW, 'helvetica', 'normal', bodyFontSize);
+        drawLinesPaginated(wrapped, marginX, 'helvetica', 'normal', bodyFontSize, palette.ink, lineFactor);
+        y += 2.4;
       }
     }
 
-    y += 3;
+    y += 3.5;
   };
 
   // === RENDER FORMAL SECTIONS ===
@@ -524,7 +826,11 @@ export async function generateInstitutionalPdf({
     const hasCriticalAlert = !/sin alertas cr[ií]ticas inmediatas/i.test(
       report.alertas_criticas_seguridad
     );
-    renderSection('1. Alertas Críticas de Seguridad', report.alertas_criticas_seguridad, hasCriticalAlert);
+    renderSection(
+      '1. Alertas Críticas de Seguridad',
+      report.alertas_criticas_seguridad,
+      hasCriticalAlert
+    );
     renderSection('2. Contexto Clínico y Calidad Técnica', report.contexto_y_calidad_tecnica);
     renderSection('3. Evaluación de Dispositivos Invasivos', report.evaluacion_dispositivos);
     renderSection(
@@ -547,11 +853,14 @@ export async function generateInstitutionalPdf({
       'Resumen Clínico',
       report.conducta_y_sugerencias_accionables.resumen_ejecutivo_integrado
     );
-    renderSection('Hallazgos Torácicos', report.evaluacion_pulmonar_y_escapes_aereos.descripcion_parenquima);
+    renderSection(
+      'Hallazgos Torácicos',
+      report.evaluacion_pulmonar_y_escapes_aereos.descripcion_parenquima
+    );
     renderSection('Hallazgos Abdominales', report.evaluacion_abdominal.impresion_abdominal);
   }
 
-  // === EMBED ONLY CRITICAL PROJECTIONS (NO MULTIPLE EXPOSURES) ===
+  // === EMBED ONLY CRITICAL PROJECTIONS WITH STRICTLY BOUNDED LEGEND ===
   if (criticalImages.length > 0) {
     const rendered = (
       await Promise.all(
@@ -563,66 +872,110 @@ export async function generateInstitutionalPdf({
     ).filter((item) => item.canvas !== null);
 
     if (rendered.length > 0) {
-      ensureSpace(78);
-      doc.setFont('times', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(...palette.navy);
-      doc.text('Anexo Gráfico — Proyecciones con Hallazgos Críticos', marginX, y);
-      y += 2;
-      doc.setDrawColor(...palette.hairline);
-      doc.setLineWidth(0.3);
-      doc.line(marginX, y, pageW - marginX, y);
-      y += 5;
+      ensureSpace(105);
+      renderSectionHeading('Anexo Gráfico - Proyecciones con Hallazgos Críticos', false);
 
       const isSideBySide = rendered.length === 2;
-      const boxW = isSideBySide ? (contentW - 6) / 2 : Math.min(contentW, 118);
-      const maxImgH = isSideBySide ? 76 : 86;
+      const colW = isSideBySide ? (contentW - 6) / 2 : contentW;
+      const maxImgW = isSideBySide ? colW - 2 : 122;
+      const maxImgH = isSideBySide ? 82 : 96;
 
-      let rowMaxH = 0;
       const startY = y;
+      let maxImageBlockH = 0;
 
       rendered.forEach((item, idx) => {
         const c = item.canvas!;
         const ratio = c.width / c.height;
-        let drawW = boxW;
+        let drawW = maxImgW;
         let drawH = drawW / ratio;
         if (drawH > maxImgH) {
           drawH = maxImgH;
           drawW = drawH * ratio;
         }
-        const xPos = isSideBySide
-          ? marginX + idx * (boxW + 6) + (boxW - drawW) / 2
-          : marginX + (contentW - drawW) / 2;
+        const colLeft = isSideBySide ? marginX + idx * (colW + 6) : marginX;
+        const xPos = colLeft + (colW - drawW) / 2;
 
         doc.setDrawColor(...palette.hairline);
-        doc.setLineWidth(0.3);
-        doc.rect(xPos - 0.5, startY - 0.5, drawW + 1, drawH + 1);
+        doc.setLineWidth(0.35);
+        doc.rect(xPos - 0.6, startY - 0.6, drawW + 1.2, drawH + 1.2);
         doc.addImage(c.dataUrl, 'JPEG', xPos, startY, drawW, drawH);
 
-        // Caption below image
+        // Centered caption strictly within column
         doc.setFont('helvetica', 'bold');
-        doc.setFontSize(8);
+        doc.setFontSize(8.2);
         doc.setTextColor(...palette.ink);
-        doc.text(item.source.label, xPos + drawW / 2, startY + drawH + 4.5, { align: 'center' });
-
-        // Numbered legend for this projection
-        let legY = startY + drawH + 8.5;
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.4);
-        doc.setTextColor(...palette.muted);
-        item.source.annotations.forEach((ann, aIdx) => {
-          const line = `${aIdx + 1}. ${ann.titulo}${ann.detalle ? ` — ${ann.detalle}` : ''}`;
-          const wrapped = doc.splitTextToSize(line, boxW) as string[];
-          doc.text(wrapped, isSideBySide ? marginX + idx * (boxW + 6) : xPos, legY, {
-            lineHeightFactor: 1.25,
-          });
-          legY += wrapped.length * 3.2 + 1;
+        doc.text(sanitizePdfText(item.source.label), colLeft + colW / 2, startY + drawH + 4.8, {
+          align: 'center',
         });
 
-        rowMaxH = Math.max(rowMaxH, legY - startY);
+        maxImageBlockH = Math.max(maxImageBlockH, drawH + 8.5);
       });
 
-      y = startY + rowMaxH + 4;
+      y = startY + maxImageBlockH + 2;
+
+      // Full-width bounded legend below the image(s) so NO finding description ever overflows the right margin!
+      rendered.forEach((item) => {
+        if (item.source.annotations.length === 0) return;
+
+        if (isSideBySide) {
+          ensureSpace(10);
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(8);
+          doc.setTextColor(...palette.navy);
+          doc.text(sanitizePdfText(`Hallazgos señalados - ${item.source.label}:`), marginX, y);
+          y += 4.2;
+        }
+
+        const legFontSize = 8.0;
+        const legLineStep = legFontSize * PT_TO_MM * 1.38;
+        const badgeColW = 7.5;
+        const textMaxW = contentW - badgeColW - 4;
+
+        item.source.annotations.forEach((ann, aIdx) => {
+          const entryText = sanitizePdfText(
+            `${ann.titulo}${ann.detalle ? ` - ${ann.detalle}` : ''}`
+          );
+          const wrapped = measureWrappedLines(
+            entryText,
+            textMaxW,
+            'helvetica',
+            'normal',
+            legFontSize
+          );
+          const itemH = Math.max(5.2, wrapped.length * legLineStep + 2.6);
+          ensureSpace(itemH + 1.5);
+
+          const rowTop = y - 1;
+          doc.setFillColor(...palette.softBg);
+          doc.setDrawColor(...palette.hairline);
+          doc.setLineWidth(0.2);
+          doc.roundedRect(marginX, rowTop, contentW, itemH, 1.2, 1.2, 'FD');
+
+          // Numbered badge circle
+          const badgeColor: Rgb = !isColor
+            ? [39, 39, 42]
+            : ann.severidad === 'critico'
+              ? [190, 18, 60]
+              : [180, 83, 9];
+          doc.setFillColor(...badgeColor);
+          doc.circle(marginX + 4.2, rowTop + 3.4, 2.0, 'F');
+          doc.setFont('helvetica', 'bold');
+          doc.setFontSize(7);
+          doc.setTextColor(255, 255, 255);
+          doc.text(String(aIdx + 1), marginX + 4.2, rowTop + 4.2, { align: 'center' });
+
+          doc.setFont('helvetica', 'normal');
+          doc.setFontSize(legFontSize);
+          doc.setTextColor(...palette.ink);
+          wrapped.forEach((ln, lIdx) => {
+            doc.text(ln, marginX + badgeColW + 1.5, rowTop + 4.1 + lIdx * legLineStep);
+          });
+
+          y = rowTop + itemH + 1.6;
+        });
+
+        y += 2;
+      });
     }
   }
 
@@ -647,7 +1000,9 @@ export async function generateInstitutionalPdf({
     doc.setFontSize(7);
     doc.setTextColor(...palette.muted);
     doc.text(
-      'NICU-RADx · Suite NICU-APPS · Mat. C. Solar (UPC Neonatal CASR) · Documento de apoyo clínico.',
+      sanitizePdfText(
+        'NICU-RADx · Suite NICU-APPS · Mat. C. Solar (UPC Neonatal CASR) · Documento de apoyo clínico.'
+      ),
       textStartX,
       footY + 6.4,
       { maxWidth: pageW - marginX - textStartX - 22 }

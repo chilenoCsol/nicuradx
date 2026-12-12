@@ -499,6 +499,224 @@ function parseCriticalProjectionsList(
   return Array.from(set);
 }
 
+interface DetectedPulmonaryAlert {
+  zoneLabel: string;
+  shortTitle: string;
+  sentence: string;
+  punto_x: number;
+  punto_y: number;
+  caja: [number, number, number, number];
+}
+
+function detectPositiveFocalPulmonaryFindings(
+  thoracicText: string,
+  impressionText: string
+): DetectedPulmonaryAlert[] {
+  const combined = `${thoracicText}\n${impressionText}`;
+  const rawSentences = combined
+    .replace(/\r\n/g, '\n')
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.replace(/^[-*•\d.)\s]+/, '').replace(/\*\*/g, '').trim())
+    .filter((s) => s.length >= 20);
+
+  const findingRegex =
+    /\b(opacidad\s+(?:parcheada|focal|basal|alveolar|confluente|retrocard[ií]aca|triangular|ret[ií]culo-?alveolar|en\s+base|en\s+l[oó]bulo)|mayor\s+opacidad|condensaci[oó]n|consolidaci[oó]n|atelectasia|neumon[ií]a|proceso\s+inflamatorio(?:\/infeccioso)?|proceso\s+infeccioso|infiltrado\s+(?:focal|basal|alveolar|parcheado)|derrame\s+pleural|neumot[oó]rax|neumomediastino|enfisema\s+intersticial)\b/gi;
+  const negationBeforeRegex =
+    /\b(sin|ausencia\s+de|descarta\w*|no\s+se\s+(?:observa|identifica|visualiza|evidencia|aprecia)\w*|ni)\s+[^.,;:]{0,38}$/i;
+  const deviceOnlyContextRegex =
+    /\b(riesgo\s+de\s+(?:monointubaci[oó]n|barotrauma|atelectasia)|tubo\s+endotraqueal|cat[eé]ter|picc|cvu|cau)\b/i;
+
+  const foundZones = new Map<string, DetectedPulmonaryAlert>();
+
+  for (const sentence of rawSentences) {
+    if (
+      deviceOnlyContextRegex.test(sentence) &&
+      !/\b(base\s+pulmonar|l[oó]bulo|paracard[ií]ac|cardiofr[eé]nico|campo\s+pulmonar)\b/i.test(
+        sentence
+      )
+    ) {
+      continue;
+    }
+
+    findingRegex.lastIndex = 0;
+    let positiveMatch = false;
+    let match: RegExpExecArray | null;
+    while ((match = findingRegex.exec(sentence)) !== null) {
+      const prefix = sentence.slice(Math.max(0, match.index - 45), match.index);
+      if (!negationBeforeRegex.test(prefix)) {
+        positiveMatch = true;
+        break;
+      }
+    }
+    if (!positiveMatch) continue;
+
+    let zoneKey = 'pulmon_general';
+    let zoneLabel = 'parénquima pulmonar';
+    let punto_x = 360;
+    let punto_y = 425;
+    let caja: [number, number, number, number] = [345, 240, 505, 460];
+
+    if (
+      /(l[oó]bulo\s+inferior\s+derech|base\s+(?:pulmonar\s+)?derech|hemit[oó]rax\s+inferior\s+derech|paracard[ií]ac[ao]\s+derech|cardiofr[eé]nico\s+derech|basal\s+derech)/i.test(
+        sentence
+      )
+    ) {
+      zoneKey = 'lid';
+      zoneLabel = 'lóbulo inferior derecho / base derecha';
+      punto_x = 360;
+      punto_y = 435;
+      caja = [355, 245, 505, 455];
+    } else if (
+      /(l[oó]bulo\s+superior\s+derech|[aá]pice\s+derech|tercio\s+superior\s+derech|hemit[oó]rax\s+superior\s+derech)/i.test(
+        sentence
+      )
+    ) {
+      zoneKey = 'lsd';
+      zoneLabel = 'lóbulo superior derecho';
+      punto_x = 345;
+      punto_y = 265;
+      caja = [200, 240, 330, 445];
+    } else if (
+      /(l[oó]bulo\s+inferior\s+izquierd|base\s+(?:pulmonar\s+)?izquierd|retrocard[ií]ac|basal\s+izquierd|hemit[oó]rax\s+inferior\s+izquierd)/i.test(
+        sentence
+      )
+    ) {
+      zoneKey = 'lii';
+      zoneLabel = 'lóbulo inferior izquierdo / base izquierda';
+      punto_x = 685;
+      punto_y = 440;
+      caja = [360, 580, 510, 780];
+    } else if (
+      /(l[oó]bulo\s+superior\s+izquierd|[aá]pice\s+izquierd|tercio\s+superior\s+izquierd)/i.test(
+        sentence
+      )
+    ) {
+      zoneKey = 'lsi';
+      zoneLabel = 'lóbulo superior izquierdo';
+      punto_x = 655;
+      punto_y = 265;
+      caja = [200, 560, 330, 760];
+    } else if (/\bderech[ao]\b/i.test(sentence)) {
+      zoneKey = 'der';
+      zoneLabel = 'hemitórax derecho';
+      punto_x = 355;
+      punto_y = 380;
+      caja = [285, 240, 480, 455];
+    } else if (/\bizquierd[ao]\b/i.test(sentence)) {
+      zoneKey = 'izq';
+      zoneLabel = 'hemitórax izquierdo';
+      punto_x = 665;
+      punto_y = 380;
+      caja = [285, 560, 480, 770];
+    }
+
+    if (foundZones.has(zoneKey)) continue;
+
+    const pathologyTag = /\bneumot[oó]rax\b/i.test(sentence)
+      ? 'Neumotórax'
+      : /\bneumomediastino\b/i.test(sentence)
+        ? 'Neumomediastino'
+        : /\benfisema\s+intersticial\b/i.test(sentence)
+          ? 'Enfisema intersticial'
+          : /\bderrame\s+pleural\b/i.test(sentence)
+            ? 'Derrame pleural'
+            : /\b(atelectasia|neumon[ií]a|inflamatorio|infeccioso)\b/i.test(sentence)
+              ? 'Opacidad (atelectasia / neumonía)'
+              : 'Opacidad / consolidación focal';
+
+    const shortZone =
+      zoneKey === 'lid'
+        ? 'LID / base derecha'
+        : zoneKey === 'lsd'
+          ? 'LSD'
+          : zoneKey === 'lii'
+            ? 'LII / base izquierda'
+            : zoneKey === 'lsi'
+              ? 'LSI'
+              : zoneLabel;
+
+    foundZones.set(zoneKey, {
+      zoneLabel,
+      shortTitle: `${pathologyTag} - ${shortZone}`.slice(0, 65),
+      sentence,
+      punto_x,
+      punto_y,
+      caja,
+    });
+  }
+
+  return Array.from(foundZones.values()).slice(0, 2);
+}
+
+function reconcileCriticalPulmonaryFindings(params: {
+  alertasSeguridad: string;
+  hallazgosToracicos: string;
+  impresionDiagnostica: string;
+  annotations: ParsedCriticalAnnotation[];
+  urgency: 'Crítico' | 'Prioritario' | 'Seguimiento Habitual';
+}): {
+  alertasSeguridad: string;
+  annotations: ParsedCriticalAnnotation[];
+  urgency: 'Crítico' | 'Prioritario' | 'Seguimiento Habitual';
+} {
+  const detected = detectPositiveFocalPulmonaryFindings(
+    params.hallazgosToracicos,
+    params.impresionDiagnostica
+  );
+  if (detected.length === 0) {
+    return {
+      alertasSeguridad: params.alertasSeguridad,
+      annotations: params.annotations,
+      urgency: params.urgency,
+    };
+  }
+
+  let alertasSeguridad = params.alertasSeguridad;
+  const annotations = [...params.annotations];
+  let urgency = params.urgency;
+
+  const pulmonaryTermRegex =
+    /\b(opacidad|condensaci[oó]n|consolidaci[oó]n|atelectasia|neumon[ií]a|inflamatori|infeccios|infiltrad|l[oó]bulo|basal|derrame\s+pleural|neumot[oó]rax|neumomediastino|enfisema\s+intersticial|parenquimat)\b/i;
+
+  const nonDeviceAlertLines = alertasSeguridad
+    .split('\n')
+    .filter((line) => !/\b(tet|endotraqueal|picc|cvu|cau|sonda\s+g[aá]strica|cat[eé]ter)\b/i.test(line))
+    .join('\n');
+
+  const hasPulmonaryPrimaryAlert = pulmonaryTermRegex.test(nonDeviceAlertLines);
+  const hasPulmonaryAnnotation = annotations.some((ann) =>
+    pulmonaryTermRegex.test(`${ann.titulo} ${ann.detalle}`)
+  );
+
+  for (const item of detected) {
+    if (!hasPulmonaryPrimaryAlert) {
+      const bullet = `- **Hallazgo parenquimatoso focal en ${item.zoneLabel} [ALERTA CLÍNICA]:** ${item.sentence} Correlacionar con clínica respiratoria, auscultación y verificación en monitor PACS.`;
+      alertasSeguridad = /sin alertas cr[ií]ticas inmediatas/i.test(alertasSeguridad)
+        ? bullet
+        : `${alertasSeguridad}\n${bullet}`;
+    }
+
+    if (!hasPulmonaryAnnotation && annotations.length < 10) {
+      annotations.push({
+        id: `crit-${annotations.length + 1}`,
+        proyeccion: 'AP',
+        severidad: 'critico',
+        titulo: item.shortTitle,
+        detalle: item.sentence.slice(0, 125),
+        punto_x: item.punto_x,
+        punto_y: item.punto_y,
+        caja: item.caja,
+      });
+    }
+  }
+
+  if (urgency === 'Seguimiento Habitual') {
+    urgency = 'Prioritario';
+  }
+
+  return { alertasSeguridad, annotations, urgency };
+}
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -652,15 +870,16 @@ async function startServer() {
 
 INSTRUCCIONES DE SALIDA ESTRUCTURADA (EXCLUSIVAMENTE REDACCIÓN MÉDICA FORMAL — SIN MENCIONAR SOFTWARE, CANALES, FILTROS NI ALGORITMOS):
 Devuelve un único objeto JSON plano con estas 9 claves de texto siguiendo exactamente las 6 secciones del formato obligatorio:
-1. "nivel_urgencia_global": exactamente "Crítico", "Prioritario" o "Seguimiento Habitual".
-2. "proyecciones_criticas": indica únicamente la(s) proyección(es) donde existe algún hallazgo crítico o dispositivo malposicionado/subóptimo que el clínico deba revisar visualmente ("AP", "Lateral", "AP, Lateral", o "Ninguna" si no hay hallazgos críticos ni subóptimos relevantes).
-3. "alertas_criticas_seguridad": contenido Markdown de la sección **1. ALERTAS CRÍTICAS DE SEGURIDAD**. Lista con viñetas de cualquier dispositivo malposicionado/subóptimo con riesgo respiratorio/hemodinámico o fuga aérea/neumoperitoneo/atelectasia crítica. Si todo está en orden, escribe exactamente: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
+1. "nivel_urgencia_global": exactamente "Crítico", "Prioritario" o "Seguimiento Habitual". (Usa "Crítico" ante malposición crítica de dispositivos, fuga aérea, neumoperitoneo o consolidación/atelectasia/neumonía relevante; usa al menos "Prioritario" ante cualquier opacidad focal pulmonar o dispositivo subóptimo).
+2. "proyecciones_criticas": indica la(s) proyección(es) donde existe algún hallazgo crítico o accionable (dispositivo malposicionado/subóptimo, fuga aérea, opacidad/consolidación/atelectasia/neumonía focal, derrame pleural o signo de alarma abdominal) que el clínico deba revisar visualmente ("AP", "Lateral", "AP, Lateral", o "Ninguna" solo si no hay ningún hallazgo accionable).
+3. "alertas_criticas_seguridad": contenido Markdown de la sección **1. ALERTAS CRÍTICAS DE SEGURIDAD**. Lista con viñetas de **TODOS** los hallazgos accionables o de riesgo vital identificados en el estudio: (a) dispositivos malposicionados o subóptimos, (b) fugas aéreas, (c) **TODA opacidad focal, condensación, consolidación, atelectasia (lobar, basal o subsegmentaria), sospecha de neumonía/proceso inflamatorio-infeccioso pulmonar o derrame pleural** descrito en la sección 4, y (d) signos de alarma abdominal o fracturas. **REGLA DE COHERENCIA OBLIGATORIA:** si en la sección 4 o 6 describes una opacidad focal, atelectasia o sospecha de neumonía (ej. lóbulo inferior derecho / base derecha), DEBES incluirla obligatoriamente como una viñeta destacada en esta sección 1. Si no existe ningún hallazgo accionable en dispositivos, pulmón, pleura ni abdomen, escribe exactamente: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
 4. "contexto_y_calidad_tecnica": contenido Markdown de la sección **2. CONTEXTO CLÍNICO Y CALIDAD TÉCNICA**. Síntesis breve de antecedentes clínicos recibidos y evaluación completa del Paso 1 (proyección y región, rotación clavicular/costal, conteo de arcos costales posteriores sobre cúpula diafragmática derecha, penetración y artefactos externos superpuestos).
 5. "evaluacion_dispositivos": contenido Markdown de la sección **3. EVALUACIÓN DE DISPOSITIVOS INVASIVOS**. Tabla Markdown limpia de 4 columnas (| Dispositivo | Trayecto y Nivel Anatómico Distal | Estado de Posición | Observación / Conducta |) clasificando cada dispositivo como **[ÓPTIMA]**, **[SUBÓPTIMA]** o **[MALPOSICIONADA - ALERTA]**, cubriendo todos los dispositivos visibles y los reportados (${reportedDevicesSummary}).
 6. "hallazgos_toracicos": contenido Markdown de la sección **4. HALLAZGOS TORÁCICOS (CARDIOMEDIASTINO, PULMÓN Y PLEURA)**. Redacción médica detallada y sistemática cubriendo Paso 3 (ICT cuantitativo, morfología y definición de contornos cardíacos, timo, centralidad traqueal/mediastínica) y Paso 4 (volumen/simetría de ambos hemitórax, evaluación lóbulo por lóbulo destacando cualquier condensación/consolidación, atelectasia o neumonía basal/lóbulo inferior derecho/retrocardíaca, broncograma aéreo, signo de la silueta, Signo de la Columna en lateral si existe, ángulos costofrénicos/cardiofrénicos, espacio pleural y búsqueda de fugas aéreas).
 7. "hallazgos_abdominales_y_oseos": contenido Markdown de la sección **5. HALLAZGOS ABDOMINALES Y ÓSEOS**. Redacción médica anatómica y morfológica detallada cubriendo Paso 5 (silueta, tamaño y bordes del hígado y bazo, morfología de la cámara gástrica, distribución y calibre del patrón gaseoso intestinal, paredes de asas y signos de alarma gastrointestinal como asas fijas, neumatosis, gas portal o neumoperitoneo) y Paso 6 (clavículas, arcos costales, escápulas, húmeros, columna vertebral, densidad ósea y partes blandas torácicas/abdominales); o indicar "No aplicable: estudio limitado a tórax" en el segmento abdominal si corresponde.
 8. "impresion_diagnostica_y_correlacion": contenido Markdown de la sección **6. IMPRESIÓN DIAGNÓSTICA Y CORRELACIÓN CLÍNICA**. Conclusiones numeradas en orden de relevancia clínica integrando edad gestacional, días de vida y soporte ventilatorio, diagnósticos diferenciales principales (incluyendo toda condensación/atelectasia/neumonía focal y alteración visceral objetivada) y controles radiológicos post-ajuste sugeridos.
-9. "anotaciones_criticas_json": STRING con un JSON Array válido que incluya ÚNICAMENTE los hallazgos críticos o accionables (dispositivos malposicionados/subóptimos, fugas aéreas, condensaciones/atelectasias/neumonías lobares relevantes o signos de alarma abdominal) ubicados sobre las proyecciones originales ("AP"${lateralDetected ? ' y/o "Lateral"' : ''}). Si no hay hallazgos críticos, devuelve "[]".
+9. "anotaciones_criticas_json": STRING con un JSON Array válido que incluya **TODOS** los hallazgos críticos o accionables mencionados en la sección 1 y en la sección 4: dispositivos malposicionados/subóptimos, fugas aéreas, **TODA opacidad focal, condensación, consolidación, atelectasia (lobar, basal o subsegmentaria) o sospecha de neumonía/proceso inflamatorio-infeccioso pulmonar**, derrame pleural o signos de alarma abdominal ubicados sobre las proyecciones originales ("AP"${lateralDetected ? ' y/o "Lateral"' : ''}). Si no hay ningún hallazgo accionable, devuelve "[]".
+   - **COHERENCIA OBLIGATORIA:** cada opacidad/consolidación/atelectasia/neumonía focal descrita en "hallazgos_toracicos" DEBE tener su propio objeto anotado en este array con "severidad": "critico", coordenadas punto_x, punto_y y su "caja": [ymin, xmin, ymax, xmax] delimitando el área afectada.
    - Formato de cada elemento: {"proyeccion": "AP"${lateralDetected ? '|"Lateral"' : ''}, "severidad": "critico"|"suboptimo", "titulo": "Etiqueta clínica breve (máx 45 caracteres)", "detalle": "Nivel vertebral / hallazgo conciso (máx 90 caracteres)", "punto_x": 0..1000, "punto_y": 0..1000, "caja": [ymin, xmin, ymax, xmax] (obligatorio para condensaciones/opacidades/atelectasias focales)}
    - Coordenadas en escala 0..1000 de la proyección original (en AP: x<500 = lado DERECHO del paciente; x>500 = lado IZQUIERDO del paciente).`;
 
@@ -824,10 +1043,30 @@ ${clinicalPrompt}`;
             : `${alertasSeguridad}\n${missingBullets}`;
         }
 
-        const criticalAnnotations = parseCriticalAnnotations(
+        const hallazgosToracicos = cleanField(
+          parsed.hallazgos_toracicos,
+          CLINICAL_HUMILITY_PHRASE
+        );
+        const impresionDiagnostica = cleanField(
+          parsed.impresion_diagnostica_y_correlacion,
+          CLINICAL_HUMILITY_PHRASE
+        );
+
+        const parsedAnnotations = parseCriticalAnnotations(
           parsed.anotaciones_criticas_json,
           lateralDetected
         );
+
+        const reconciled = reconcileCriticalPulmonaryFindings({
+          alertasSeguridad,
+          hallazgosToracicos,
+          impresionDiagnostica,
+          annotations: parsedAnnotations,
+          urgency: normalizeUrgency(parsed.nivel_urgencia_global),
+        });
+
+        alertasSeguridad = reconciled.alertasSeguridad;
+        const criticalAnnotations = reconciled.annotations;
         const criticalProjections = parseCriticalProjectionsList(
           parsed.proyecciones_criticas,
           criticalAnnotations,
@@ -836,7 +1075,7 @@ ${clinicalPrompt}`;
 
         const report = {
           formato: 'nicu_radx_v3' as const,
-          nivel_urgencia_global: normalizeUrgency(parsed.nivel_urgencia_global),
+          nivel_urgencia_global: reconciled.urgency,
           alerta_proyeccion_unica: isSingleProjection,
           mensaje_alerta_proyeccion_unica: isSingleProjection
             ? 'Estudio de proyección única (AP en decúbito supino sin proyección lateral ni rayo horizontal).'
@@ -854,18 +1093,12 @@ ${clinicalPrompt}`;
             CLINICAL_HUMILITY_PHRASE
           ),
           evaluacion_dispositivos: evaluacionDispositivos,
-          hallazgos_toracicos: cleanField(
-            parsed.hallazgos_toracicos,
-            CLINICAL_HUMILITY_PHRASE
-          ),
+          hallazgos_toracicos: hallazgosToracicos,
           hallazgos_abdominales_y_oseos: cleanField(
             parsed.hallazgos_abdominales_y_oseos,
             'No aplicable: estudio limitado a tórax.'
           ),
-          impresion_diagnostica_y_correlacion: cleanField(
-            parsed.impresion_diagnostica_y_correlacion,
-            CLINICAL_HUMILITY_PHRASE
-          ),
+          impresion_diagnostica_y_correlacion: impresionDiagnostica,
           anotaciones_criticas: criticalAnnotations,
           descargo_clinico:
             'Informe de apoyo a la lectura sistemática radiológica neonatal generado en NICU-RADx (Suite NICU-APPS · Mat. C. Solar, UPC Neonatal CASR). No reemplaza la evaluación clínica directa, la auscultación ni el dictamen definitivo en monitor diagnóstico PACS.',
