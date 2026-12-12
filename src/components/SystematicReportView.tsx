@@ -1,5 +1,14 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, Check, Copy, FileDown, Info, Loader2, Printer } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  ClipboardList,
+  Copy,
+  FileDown,
+  Info,
+  Loader2,
+  Printer,
+} from 'lucide-react';
 import { MarkdownClinicalBlock } from './MarkdownClinicalBlock';
 import { CriticalProjectionsView } from './CriticalProjectionsView';
 import {
@@ -43,6 +52,9 @@ function formatNicuRadxPlainText(
     `Prioridad clínica: ${report.nivel_urgencia_global}`,
     `Paciente: ${facts}`,
     '',
+    ...(report.sintesis_ficha_clinica
+      ? ['SÍNTESIS PARA FICHA CLÍNICA ELECTRÓNICA', report.sintesis_ficha_clinica, '']
+      : []),
     '1. ALERTAS CRÍTICAS DE SEGURIDAD',
     report.alertas_criticas_seguridad,
     '',
@@ -113,6 +125,7 @@ export const SystematicReportView: React.FC<SystematicReportViewProps> = ({
   sourceImages,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [copiedSynthesis, setCopiedSynthesis] = useState(false);
   const [exportingPdf, setExportingPdf] = useState<'color' | 'bw' | null>(null);
 
   // Build list of ONLY original projections where a critical/actionable finding was identified
@@ -159,6 +172,16 @@ export const SystematicReportView: React.FC<SystematicReportViewProps> = ({
       await navigator.clipboard.writeText(text);
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard may be restricted in iframe
+    }
+  };
+
+  const handleCopySynthesis = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedSynthesis(true);
+      setTimeout(() => setCopiedSynthesis(false), 1800);
     } catch {
       // Clipboard may be restricted in iframe
     }
@@ -259,22 +282,14 @@ export const SystematicReportView: React.FC<SystematicReportViewProps> = ({
       {/* Institutional Report Document Body */}
       <div className="p-6 sm:p-7 space-y-6">
         {/* Institutional Header inside Report */}
-        <header className="pb-5 border-b border-[#E5EEE9] dark:border-[#22312C] flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="font-editorial text-xl font-bold text-[#141E1B] dark:text-[#EDF3F1]">
-              Informe Radiológico Neonatal
-            </h2>
-            <p className="text-xs text-[#5A6B64] dark:text-[#96ACA3]">
-              Unidad de Paciente Crítico Neonatal · NICU-RADx
-              {isNicuRadxReport(report) && ` · ${report.proyecciones_y_calibracion}`}
-            </p>
-          </div>
-          <img
-            src="/assets/aistudio/1796885413315_88663498.jpg"
-            alt="Logotipo Suite NICU-APPS"
-            referrerPolicy="no-referrer"
-            className="w-11 h-11 rounded-full object-contain p-0.5 border border-[#DCE5E1] dark:border-[#263732] bg-white shrink-0"
-          />
+        <header className="pb-5 border-b border-[#E5EEE9] dark:border-[#22312C] space-y-1">
+          <h2 className="font-editorial text-xl font-bold text-[#141E1B] dark:text-[#EDF3F1]">
+            Informe Radiológico Neonatal
+          </h2>
+          <p className="text-xs text-[#5A6B64] dark:text-[#96ACA3] leading-relaxed">
+            Unidad de Paciente Crítico Neonatal · NICU-RADx
+            {isNicuRadxReport(report) && ` · ${report.proyecciones_y_calibracion}`}
+          </p>
         </header>
 
         {/* Discreet Amber Banner: Free Standard Engine Notice */}
@@ -291,6 +306,44 @@ export const SystematicReportView: React.FC<SystematicReportViewProps> = ({
 
         {isNicuRadxReport(report) ? (
           <>
+            {/* SÍNTESIS PARA FICHA CLÍNICA ELECTRÓNICA (<= 250 palabras) */}
+            {report.sintesis_ficha_clinica && (
+              <section
+                aria-label="Síntesis para ficha clínica electrónica"
+                className="rounded-2xl border border-[#CBE0D7] dark:border-[#264037] bg-[#F6FBF8] dark:bg-[#111D19] p-4 sm:p-5 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#DFECE6] dark:border-[#21352E]">
+                  <div className="flex items-center gap-2">
+                    <ClipboardList className="w-4 h-4 text-[#1E3A5F] dark:text-[#8FB4DE] shrink-0" />
+                    <h3 className="font-editorial text-sm font-bold text-[#1E3A5F] dark:text-[#8FB4DE]">
+                      Síntesis para Ficha Clínica Electrónica
+                    </h3>
+                  </div>
+                  <div className="no-print flex items-center gap-2.5">
+                    <span className="text-[11px] font-mono tabular-nums text-[#5A6B64] dark:text-[#8FA89E]">
+                      {report.sintesis_ficha_clinica.trim().split(/\s+/).filter(Boolean).length}{' '}
+                      palabras
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopySynthesis(report.sintesis_ficha_clinica!)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold rounded-full border border-[#C6DCD2] dark:border-[#2B463D] bg-white dark:bg-[#162621] text-[#146C53] dark:text-[#5DC9A3] hover:border-[#146C53] transition-colors whitespace-nowrap"
+                    >
+                      {copiedSynthesis ? (
+                        <Check className="w-3 h-3 text-[#146C53] dark:text-[#5DC9A3]" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>{copiedSynthesis ? 'Síntesis copiada' : 'Copiar síntesis'}</span>
+                    </button>
+                  </div>
+                </div>
+                <p className="text-[13px] leading-relaxed text-[#1A2924] dark:text-[#DDEAE5] whitespace-pre-line">
+                  {report.sintesis_ficha_clinica}
+                </p>
+              </section>
+            )}
+
             {/* 1. ALERTAS CRÍTICAS DE SEGURIDAD */}
             {(() => {
               const hasAlert = !/sin alertas cr[ií]ticas inmediatas/i.test(

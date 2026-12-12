@@ -255,26 +255,52 @@ export function App() {
           payload = rawBody ? (JSON.parse(rawBody) as typeof payload) : {};
         } catch {
           if (!response.ok) {
-            const snippet = rawBody.trim().slice(0, 260);
+            if (response.status === 503 || response.status === 502 || response.status === 504) {
+              throw new Error(
+                'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
+              );
+            }
+            if (response.status === 429) {
+              throw new Error(
+                'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.'
+              );
+            }
+            if (response.status === 413) {
+              throw new Error(
+                'Las imágenes enviadas superan el tamaño máximo permitido. Intenta cargar una captura más liviana.'
+              );
+            }
             throw new Error(
-              snippet
-                ? `Error HTTP ${response.status}: ${snippet}`
-                : `Error HTTP ${response.status} al comunicarse con el servicio de análisis radiológico.`
+              'El servidor de análisis presentó un inconveniente temporal. Por favor, presiona Reintentar en unos segundos.'
             );
           }
-          throw new Error('No se pudo procesar la respuesta del servicio de análisis radiológico.');
+          throw new Error(
+            'El servidor de análisis devolvió una respuesta incompleta. Por favor, presiona Reintentar en unos segundos.'
+          );
         }
 
         if (!response.ok) {
+          if (payload.error && !/\[Google API|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL/i.test(payload.error)) {
+            throw new Error(payload.error);
+          }
+          if (response.status === 503 || response.status === 502 || response.status === 504) {
+            throw new Error(
+              'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
+            );
+          }
+          if (response.status === 429) {
+            throw new Error(
+              'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.'
+            );
+          }
           throw new Error(
-            payload.error ||
-              `Error HTTP ${response.status}: No se pudo completar la lectura radiológica en este momento.`
+            'No se pudo completar el análisis radiológico en este momento. Por favor, presiona Reintentar en unos segundos.'
           );
         }
 
         if (!payload.report) {
           throw new Error(
-            payload.error || 'No se pudo completar la lectura radiológica en este momento.'
+            'El servidor de análisis devolvió una respuesta incompleta. Por favor, presiona Reintentar en unos segundos.'
           );
         }
 
@@ -307,9 +333,26 @@ export function App() {
         persistHistory([record, ...history]);
       } catch (err: unknown) {
         setReport(null);
-        setErrorMsg(
-          (err as Error)?.message || 'No se pudo completar la lectura radiológica. Intenta nuevamente.'
-        );
+        const rawErr = (err as Error)?.message || '';
+        const looksTechnicalOrEnglish =
+          /failed to fetch|networkerror|load failed|abort|timeout|503|unavailable|google api|unexpected token|json/i.test(
+            rawErr
+          );
+        if (!rawErr) {
+          setErrorMsg(
+            'No se pudo completar la lectura radiológica. Por favor, presiona Reintentar en unos segundos.'
+          );
+        } else if (/failed to fetch|networkerror|load failed/i.test(rawErr)) {
+          setErrorMsg(
+            'No se pudo conectar con el servidor de análisis. Verifica tu conexión a internet y presiona Reintentar.'
+          );
+        } else if (looksTechnicalOrEnglish) {
+          setErrorMsg(
+            'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
+          );
+        } else {
+          setErrorMsg(rawErr);
+        }
       } finally {
         setIsAnalyzing(false);
       }

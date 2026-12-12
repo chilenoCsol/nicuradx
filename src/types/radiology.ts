@@ -358,6 +358,8 @@ export interface NicuRadxRadiologyReport {
   proyecciones_y_calibracion: string;
   /** Projections where a critical/actionable finding requiring clinician attention was detected */
   proyecciones_criticas: Array<'AP' | 'Lateral'>;
+  /** Concise EHR synthesis in strict medical-radiologist technical Spanish (<= 250 words) */
+  sintesis_ficha_clinica?: string;
   /** Section 1: ALERTAS CRÍTICAS DE SEGURIDAD */
   alertas_criticas_seguridad: string;
   /** Section 2: CONTEXTO CLÍNICO Y CALIDAD TÉCNICA */

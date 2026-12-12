@@ -7,6 +7,9 @@ import {
 
 const FREE_MODEL_ID = 'gemini-4-hydrogen';
 const FREE_MODEL_DISPLAY_NAME = 'Gemini 4 Hydrogen (Gratuito)';
+const FALLBACK_MODEL_ID = 'gemini-2.5-flash';
+const FALLBACK_MODEL_DISPLAY_NAME = 'Gemini 2.5 Flash (Respaldo gratuito)';
+const RETRY_DELAYS_MS = [2000, 4000, 6000];
 
 const JSON_HEADERS = {
   'Content-Type': 'application/json',
@@ -79,6 +82,7 @@ const RESPONSE_SCHEMA = {
   properties: {
     nivel_urgencia_global: { type: Type.STRING },
     proyecciones_criticas: { type: Type.STRING },
+    sintesis_ficha_clinica: { type: Type.STRING },
     alertas_criticas_seguridad: { type: Type.STRING },
     contexto_y_calidad_tecnica: { type: Type.STRING },
     evaluacion_dispositivos: { type: Type.STRING },
@@ -90,6 +94,7 @@ const RESPONSE_SCHEMA = {
   required: [
     'nivel_urgencia_global',
     'proyecciones_criticas',
+    'sintesis_ficha_clinica',
     'alertas_criticas_seguridad',
     'contexto_y_calidad_tecnica',
     'evaluacion_dispositivos',
@@ -716,6 +721,37 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+function enforceMaxWords(raw: string, maxWords = 250): string {
+  const cleaned = (raw || '')
+    .replace(/^#{1,4}\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  if (!cleaned) return '';
+  const words = cleaned.split(/\s+/);
+  if (words.length <= maxWords) return cleaned;
+
+  const sliced = words.slice(0, maxWords).join(' ');
+  const lastPeriod = Math.max(
+    sliced.lastIndexOf('.'),
+    sliced.lastIndexOf(';'),
+    sliced.lastIndexOf('!')
+  );
+  if (lastPeriod >= Math.floor(sliced.length * 0.65)) {
+    return sliced.slice(0, lastPeriod + 1).trim();
+  }
+  return `${sliced.replace(/[,;:\-–—]+$/, '').trim()}.`;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function extractErrorInfo(err: unknown): {
   status?: number;
   apiStatus?: string;
@@ -738,12 +774,168 @@ function extractErrorInfo(err: unknown): {
         if (parsed?.error?.status) apiStatus = parsed.error.status;
         if (parsed?.error?.message) message = parsed.error.message;
       } catch {
-        // Keep original raw message from Google API
+        // Keep original raw message for server-side diagnostics
       }
     }
   }
 
   return { status, apiStatus, message };
+}
+
+function isRetryableOverloadError(err: unknown): boolean {
+  const { status, apiStatus, message } = extractErrorInfo(err);
+  if (status === 503 || status === 502 || status === 504) return true;
+  if (apiStatus && /UNAVAILABLE|OVERLOADED|INTERNAL/i.test(apiStatus)) return true;
+  return /503|UNAVAILABLE|overload|high demand|temporarily unavailable|service unavailable|ECONNRESET|ETIMEDOUT|socket hang up/i.test(
+    message
+  );
+}
+
+function toUserFriendlySpanishError(err: unknown): {
+  httpStatus: number;
+  userMessage: string;
+} {
+  const { status, apiStatus, message } = extractErrorInfo(err);
+  const combined = `${status ?? ''} ${apiStatus ?? ''} ${message}`;
+
+  if (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    /503|UNAVAILABLE|overload|high demand|temporarily unavailable|service unavailable|ETIMEDOUT|ECONNRESET/i.test(
+      combined
+    )
+  ) {
+    return {
+      httpStatus: 503,
+      userMessage:
+        'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.',
+    };
+  }
+
+  if (status === 429 || /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(combined)) {
+    return {
+      httpStatus: 429,
+      userMessage:
+        'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.',
+    };
+  }
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    /PERMISSION_DENIED|UNAUTHENTICATED|API_KEY|GEMINI_API_KEY/i.test(combined)
+  ) {
+    return {
+      httpStatus: 503,
+      userMessage:
+        'El servicio de análisis no está disponible temporalmente por configuración del servidor. Inténtalo nuevamente más tarde.',
+    };
+  }
+
+  if (status === 413 || /payload too large|entity too large|413/i.test(combined)) {
+    return {
+      httpStatus: 413,
+      userMessage:
+        'Las imágenes enviadas superan el tamaño máximo permitido. Intenta cargar una captura más liviana.',
+    };
+  }
+
+  if (status === 400 || /INVALID_ARGUMENT/i.test(combined)) {
+    return {
+      httpStatus: 400,
+      userMessage:
+        'No se pudieron procesar las imágenes enviadas. Verifica que los archivos sean radiografías válidas e inténtalo nuevamente.',
+    };
+  }
+
+  return {
+    httpStatus: 500,
+    userMessage:
+      'No se pudo completar el análisis radiológico por un inconveniente temporal. Por favor, presiona Reintentar en unos segundos.',
+  };
+}
+
+async function generateRadiologyWithRetryAndFallback(
+  ai: GoogleGenAI,
+  parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>
+): Promise<{
+  response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
+  modelId: string;
+  modelUsed: string;
+  thinkingLevel: string;
+  mediaResolution: string;
+}> {
+  let lastOverloadError: unknown = null;
+
+  // Up to 3 attempts on primary free model with progressive 2s, 4s, 6s delays on 503/overload
+  for (let attempt = 1; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: FREE_MODEL_ID,
+        contents: { parts },
+        config: {
+          seed: 42,
+          systemInstruction: SYSTEM_INSTRUCTION,
+          responseMimeType: 'application/json',
+          responseSchema: RESPONSE_SCHEMA,
+          mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.MEDIUM,
+          },
+        },
+      });
+      return {
+        response,
+        modelId: FREE_MODEL_ID,
+        modelUsed: FREE_MODEL_DISPLAY_NAME,
+        thinkingLevel: ThinkingLevel.MEDIUM,
+        mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+      };
+    } catch (err: unknown) {
+      if (!isRetryableOverloadError(err)) {
+        throw err;
+      }
+      lastOverloadError = err;
+      const waitMs = RETRY_DELAYS_MS[attempt - 1];
+      const info = extractErrorInfo(err);
+      console.warn(
+        `[analyze-radiograph] Intento ${attempt}/${RETRY_DELAYS_MS.length} en ${FREE_MODEL_ID} falló (${info.status ?? info.apiStatus ?? '503'}). Esperando ${waitMs} ms...`
+      );
+      await sleep(waitMs);
+    }
+  }
+
+  // Automatic fallback to gemini-2.5-flash when primary model remains 503 UNAVAILABLE
+  // Note: gemini-2.5-flash does not support thinkingLevel; omit thinkingConfig to avoid 400 errors.
+  console.warn(
+    `[analyze-radiograph] ${FREE_MODEL_ID} persiste saturado tras ${RETRY_DELAYS_MS.length} intentos. Cambiando automáticamente a ${FALLBACK_MODEL_ID}.`
+  );
+  try {
+    const fallbackResponse = await ai.models.generateContent({
+      model: FALLBACK_MODEL_ID,
+      contents: { parts },
+      config: {
+        seed: 42,
+        systemInstruction: SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        responseSchema: RESPONSE_SCHEMA,
+      },
+    });
+    return {
+      response: fallbackResponse,
+      modelId: FALLBACK_MODEL_ID,
+      modelUsed: FALLBACK_MODEL_DISPLAY_NAME,
+      thinkingLevel: 'DEFAULT',
+      mediaResolution: 'STANDARD',
+    };
+  } catch (fallbackErr: unknown) {
+    console.warn(
+      `[analyze-radiograph] Respaldo ${FALLBACK_MODEL_ID} también falló:`,
+      extractErrorInfo(fallbackErr).message
+    );
+    throw fallbackErr ?? lastOverloadError;
+  }
 }
 
 export const handler = async (event: any) => {
@@ -857,16 +1049,17 @@ export const handler = async (event: any) => {
 - Proyecciones clínicas adquiridas: ${lateralDetected ? 'AP + Lateral' : 'AP única (sin proyección Lateral)'}
 
 INSTRUCCIONES DE SALIDA ESTRUCTURADA (EXCLUSIVAMENTE REDACCIÓN MÉDICA FORMAL — SIN MENCIONAR SOFTWARE, CANALES, FILTROS NI ALGORITMOS):
-Devuelve un único objeto JSON plano con estas 9 claves de texto siguiendo exactamente las 6 secciones del formato obligatorio:
+Devuelve un único objeto JSON plano con estas 10 claves de texto siguiendo exactamente el formato obligatorio:
 1. "nivel_urgencia_global": exactamente "Crítico", "Prioritario" o "Seguimiento Habitual". (Usa "Crítico" ante malposición crítica de dispositivos, fuga aérea, neumoperitoneo o consolidación/atelectasia/neumonía relevante; usa al menos "Prioritario" ante cualquier opacidad focal pulmonar o dispositivo subóptimo).
 2. "proyecciones_criticas": indica la(s) proyección(es) donde existe algún hallazgo crítico o accionable (dispositivo malposicionado/subóptimo, fuga aérea, opacidad/consolidación/atelectasia/neumonía focal, derrame pleural o signo de alarma abdominal) que el clínico deba revisar visualmente ("AP", "Lateral", "AP, Lateral", o "Ninguna" solo si no hay ningún hallazgo accionable).
-3. "alertas_criticas_seguridad": contenido Markdown de la sección **1. ALERTAS CRÍTICAS DE SEGURIDAD**. Lista con viñetas de **TODOS** los hallazgos accionables o de riesgo vital identificados en el estudio: (a) dispositivos malposicionados o subóptimos, (b) fugas aéreas, (c) **TODA opacidad focal, condensación, consolidación, atelectasia (lobar, basal o subsegmentaria), sospecha de neumonía/proceso inflamatorio-infeccioso pulmonar o derrame pleural** descrito en la sección 4, y (d) signos de alarma abdominal o fracturas. **REGLA DE COHERENCIA OBLIGATORIA:** si en la sección 4 o 6 describes una opacidad focal, atelectasia o sospecha de neumonía (ej. lóbulo inferior derecho / base derecha), DEBES incluirla obligatoriamente como una viñeta destacada en esta sección 1. Si no existe ningún hallazgo accionable en dispositivos, pulmón, pleura ni abdomen, escribe exactamente: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
-4. "contexto_y_calidad_tecnica": contenido Markdown de la sección **2. CONTEXTO CLÍNICO Y CALIDAD TÉCNICA**. Síntesis breve de antecedentes clínicos recibidos y evaluación completa del Paso 1 (proyección y región, rotación clavicular/costal, conteo de arcos costales posteriores sobre cúpula diafragmática derecha, penetración y artefactos externos superpuestos).
-5. "evaluacion_dispositivos": contenido Markdown de la sección **3. EVALUACIÓN DE DISPOSITIVOS INVASIVOS**. Tabla Markdown limpia de 4 columnas (| Dispositivo | Trayecto y Nivel Anatómico Distal | Estado de Posición | Observación / Conducta |) clasificando cada dispositivo como **[ÓPTIMA]**, **[SUBÓPTIMA]** o **[MALPOSICIONADA - ALERTA]**, cubriendo todos los dispositivos visibles y los reportados (${reportedDevicesSummary}).
-6. "hallazgos_toracicos": contenido Markdown de la sección **4. HALLAZGOS TORÁCICOS (CARDIOMEDIASTINO, PULMÓN Y PLEURA)**. Redacción médica detallada y sistemática cubriendo Paso 3 (ICT cuantitativo, morfología y definición de contornos cardíacos, timo, centralidad traqueal/mediastínica) y Paso 4 (volumen/simetría de ambos hemitórax, evaluación lóbulo por lóbulo destacando cualquier condensación/consolidación, atelectasia o neumonía basal/lóbulo inferior derecho/retrocardíaca, broncograma aéreo, signo de la silueta, Signo de la Columna en lateral si existe, ángulos costofrénicos/cardiofrénicos, espacio pleural y búsqueda de fugas aéreas).
-7. "hallazgos_abdominales_y_oseos": contenido Markdown de la sección **5. HALLAZGOS ABDOMINALES Y ÓSEOS**. Redacción médica anatómica y morfológica detallada cubriendo Paso 5 (silueta, tamaño y bordes del hígado y bazo, morfología de la cámara gástrica, distribución y calibre del patrón gaseoso intestinal, paredes de asas y signos de alarma gastrointestinal como asas fijas, neumatosis, gas portal o neumoperitoneo) y Paso 6 (clavículas, arcos costales, escápulas, húmeros, columna vertebral, densidad ósea y partes blandas torácicas/abdominales); o indicar "No aplicable: estudio limitado a tórax" en el segmento abdominal si corresponde.
-8. "impresion_diagnostica_y_correlacion": contenido Markdown de la sección **6. IMPRESIÓN DIAGNÓSTICA Y CORRELACIÓN CLÍNICA**. Conclusiones numeradas en orden de relevancia clínica integrando edad gestacional, días de vida y soporte ventilatorio, diagnósticos diferenciales principales (incluyendo toda condensación/atelectasia/neumonía focal y alteración visceral objetivada) y controles radiológicos post-ajuste sugeridos.
-9. "anotaciones_criticas_json": STRING con un JSON Array válido que incluya **TODOS** los hallazgos críticos o accionables mencionados en la sección 1 y en la sección 4: dispositivos malposicionados/subóptimos, fugas aéreas, **TODA opacidad focal, condensación, consolidación, atelectasia (lobar, basal o subsegmentaria) o sospecha de neumonía/proceso inflamatorio-infeccioso pulmonar**, derrame pleural o signos de alarma abdominal ubicados sobre las proyecciones originales ("AP"${lateralDetected ? ' y/o "Lateral"' : ''}). Si no hay ningún hallazgo accionable, devuelve "[]".
+3. "sintesis_ficha_clinica": **SÍNTESIS PARA FICHA CLÍNICA ELECTRÓNICA** redactada en lenguaje técnico estricto de médico radiólogo pediátrico/neonatal, lista para copiar y pegar directamente en la ficha clínica, con una extensión estricta de **MÁXIMO 250 PALABRAS** (idealmente 140–220 palabras en prosa clínica continua sin títulos Markdown ni listas largas, sin mencionar software, filtros ni algoritmos). Debe integrar de forma precisa: proyección y calidad técnica relevante, nivel anatómico vertebral y estado de cada dispositivo invasivo presente/reportado, hallazgos cardiomediastínicos, parenquimatosos pulmonares (incluyendo toda opacidad/consolidación/atelectasia/neumonía focal), pleurales, abdominales y óseos relevantes, cerrando con la impresión diagnóstica principal y conducta radiológica sugerida.
+4. "alertas_criticas_seguridad": contenido Markdown de la sección **1. ALERTAS CRÍTICAS DE SEGURIDAD**. Lista con viñetas de **TODOS** los hallazgos accionables o de riesgo vital identificados en el estudio: (a) dispositivos malposicionados o subóptimos, (b) fugas aéreas, (c) **TODA opacidad focal, condensación, consolidación, atelectasia (lobar, basal o subsegmentaria), sospecha de neumonía/proceso inflamatorio-infeccioso pulmonar o derrame pleural** descrito en la sección 4, y (d) signos de alarma abdominal o fracturas. **REGLA DE COHERENCIA OBLIGATORIA:** si en la sección 4 o 6 describes una opacidad focal, atelectasia o sospecha de neumonía (ej. lóbulo inferior derecho / base derecha), DEBES incluirla obligatoriamente como una viñeta destacada en esta sección 1. Si no existe ningún hallazgo accionable en dispositivos, pulmón, pleura ni abdomen, escribe exactamente: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
+5. "contexto_y_calidad_tecnica": contenido Markdown de la sección **2. CONTEXTO CLÍNICO Y CALIDAD TÉCNICA**. Síntesis breve de antecedentes clínicos recibidos y evaluación completa del Paso 1 (proyección y región, rotación clavicular/costal, conteo de arcos costales posteriores sobre cúpula diafragmática derecha, penetración y artefactos externos superpuestos).
+6. "evaluacion_dispositivos": contenido Markdown de la sección **3. EVALUACIÓN DE DISPOSITIVOS INVASIVOS**. Tabla Markdown limpia de 4 columnas (| Dispositivo | Trayecto y Nivel Anatómico Distal | Estado de Posición | Observación / Conducta |) clasificando cada dispositivo como **[ÓPTIMA]**, **[SUBÓPTIMA]** o **[MALPOSICIONADA - ALERTA]**, cubriendo todos los dispositivos visibles y los reportados (${reportedDevicesSummary}).
+7. "hallazgos_toracicos": contenido Markdown de la sección **4. HALLAZGOS TORÁCICOS (CARDIOMEDIASTINO, PULMÓN Y PLEURA)**. Redacción médica detallada y sistemática cubriendo Paso 3 (ICT cuantitativo, morfología y definición de contornos cardíacos, timo, centralidad traqueal/mediastínica) y Paso 4 (volumen/simetría de ambos hemitórax, evaluación lóbulo por lóbulo destacando cualquier condensación/consolidación, atelectasia o neumonía basal/lóbulo inferior derecho/retrocardíaca, broncograma aéreo, signo de la silueta, Signo de la Columna en lateral si existe, ángulos costofrénicos/cardiofrénicos, espacio pleural y búsqueda de fugas aéreas).
+8. "hallazgos_abdominales_y_oseos": contenido Markdown de la sección **5. HALLAZGOS ABDOMINALES Y ÓSEOS**. Redacción médica anatómica y morfológica detallada cubriendo Paso 5 (silueta, tamaño y bordes del hígado y bazo, morfología de la cámara gástrica, distribución y calibre del patrón gaseoso intestinal, paredes de asas y signos de alarma gastrointestinal como asas fijas, neumatosis, gas portal o neumoperitoneo) y Paso 6 (clavículas, arcos costales, escápulas, húmeros, columna vertebral, densidad ósea y partes blandas torácicas/abdominales); o indicar "No aplicable: estudio limitado a tórax" en el segmento abdominal si corresponde.
+9. "impresion_diagnostica_y_correlacion": contenido Markdown de la sección **6. IMPRESIÓN DIAGNÓSTICA Y CORRELACIÓN CLÍNICA**. Conclusiones numeradas en orden de relevancia clínica integrando edad gestacional, días de vida y soporte ventilatorio, diagnósticos diferenciales principales (incluyendo toda condensación/atelectasia/neumonía focal y alteración visceral objetivada) y controles radiológicos post-ajuste sugeridos.
+10. "anotaciones_criticas_json": STRING con un JSON Array válido que incluya **TODOS** los hallazgos críticos o accionables mencionados en la sección 1 y en la sección 4: dispositivos malposicionados/subóptimos, fugas aéreas, **TODA opacidad focal, condensación, consolidación, atelectasia (lobar, basal o subsegmentaria) o sospecha de neumonía/proceso inflamatorio-infeccioso pulmonar**, derrame pleural o signos de alarma abdominal ubicados sobre las proyecciones originales ("AP"${lateralDetected ? ' y/o "Lateral"' : ''}). Si no hay ningún hallazgo accionable, devuelve "[]".
    - **COHERENCIA OBLIGATORIA:** cada opacidad/consolidación/atelectasia/neumonía focal descrita en "hallazgos_toracicos" DEBE tener su propio objeto anotado en este array con "severidad": "critico", coordenadas punto_x, punto_y y su "caja": [ymin, xmin, ymax, xmax] delimitando el área afectada.
    - Formato de cada elemento: {"proyeccion": "AP"${lateralDetected ? '|"Lateral"' : ''}, "severidad": "critico"|"suboptimo", "titulo": "Etiqueta clínica breve (máx 45 caracteres)", "detalle": "Nivel vertebral / hallazgo conciso (máx 90 caracteres)", "punto_x": 0..1000, "punto_y": 0..1000, "caja": [ymin, xmin, ymax, xmax] (obligatorio para condensaciones/opacidades/atelectasias focales)}
    - Coordenadas en escala 0..1000 de la proyección original (en AP: x<500 = lado DERECHO del paciente; x>500 = lado IZQUIERDO del paciente).`;
@@ -899,25 +1092,13 @@ ${clinicalPrompt}`;
 
     parts.push({ text: fullPrompt });
 
-    const modelId = FREE_MODEL_ID;
-    const modelUsed = FREE_MODEL_DISPLAY_NAME;
-    const activeThinkingLevel = ThinkingLevel.MEDIUM;
-    const activeMediaResolution = 'MEDIA_RESOLUTION_HIGH';
-
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts },
-      config: {
-        seed: 42,
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: RESPONSE_SCHEMA,
-        mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
-        thinkingConfig: {
-          thinkingLevel: activeThinkingLevel,
-        },
-      },
-    });
+    const {
+      response,
+      modelId,
+      modelUsed,
+      thinkingLevel: activeThinkingLevel,
+      mediaResolution: activeMediaResolution,
+    } = await generateRadiologyWithRetryAndFallback(ai, parts);
 
     const rawText = (response.text ?? '')
       .trim()
@@ -928,17 +1109,21 @@ ${clinicalPrompt}`;
 
     if (!rawText) {
       return jsonResponse(502, {
-        error: `Google API (${modelId}) devolvió una respuesta vacía.`,
-        errorDetails: {
-          code: 502,
-          statusText: 'EMPTY_RESPONSE',
-          rawMessage: `La respuesta de ${modelId} no contenía texto JSON.`,
-          model: modelId,
-        },
+        error:
+          'El servidor de análisis devolvió una respuesta incompleta. Por favor, presiona Reintentar en unos segundos.',
       });
     }
 
-    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      return jsonResponse(502, {
+        error:
+          'El servidor de análisis devolvió una respuesta con formato incompleto. Por favor, presiona Reintentar en unos segundos.',
+      });
+    }
+
     if (
       !parsed ||
       typeof parsed !== 'object' ||
@@ -946,13 +1131,8 @@ ${clinicalPrompt}`;
         typeof parsed.hallazgos_toracicos !== 'string')
     ) {
       return jsonResponse(502, {
-        error: 'La respuesta no contiene la estructura clínica esperada.',
-        errorDetails: {
-          code: 502,
-          statusText: 'INVALID_JSON_STRUCTURE',
-          rawMessage: rawText.slice(0, 400),
-          model: modelId,
-        },
+        error:
+          'El informe recibido no contiene la estructura clínica esperada. Por favor, presiona Reintentar en unos segundos.',
       });
     }
 
@@ -1019,6 +1199,12 @@ ${clinicalPrompt}`;
       lateralDetected
     );
 
+    const rawSintesis =
+      typeof parsed.sintesis_ficha_clinica === 'string' && parsed.sintesis_ficha_clinica.trim()
+        ? sanitizeCategoricalText(parsed.sintesis_ficha_clinica.trim())
+        : `${impresionDiagnostica}`;
+    const sintesisFichaClinica = enforceMaxWords(rawSintesis, 250);
+
     const report = {
       formato: 'nicu_radx_v3' as const,
       nivel_urgencia_global: reconciled.urgency,
@@ -1033,6 +1219,7 @@ ${clinicalPrompt}`;
         lateralDetected ? 'Proyección AP + Lateral' : 'Proyección AP única'
       } · Referencia vertebral estimada: ${refVertebral}`,
       proyecciones_criticas: criticalProjections,
+      sintesis_ficha_clinica: sintesisFichaClinica,
       alertas_criticas_seguridad: alertasSeguridad,
       contexto_y_calidad_tecnica: cleanField(
         parsed.contexto_y_calidad_tecnica,
@@ -1069,19 +1256,14 @@ ${clinicalPrompt}`;
       },
     });
   } catch (error: unknown) {
-    const { status, apiStatus, message } = extractErrorInfo(error);
-    const httpStatus =
-      typeof status === 'number' && status >= 400 && status <= 599 ? status : 500;
-    const codeHeader = [status ?? httpStatus, apiStatus].filter(Boolean).join(' ');
+    const technical = extractErrorInfo(error);
+    console.warn(
+      `[analyze-radiograph] Error final (${technical.status ?? technical.apiStatus ?? 'ERR'}): ${technical.message}`
+    );
+    const { httpStatus, userMessage } = toUserFriendlySpanishError(error);
 
     return jsonResponse(httpStatus, {
-      error: `[Google API ${codeHeader}] ${message}`,
-      errorDetails: {
-        code: status ?? httpStatus,
-        statusText: apiStatus ?? null,
-        rawMessage: message,
-        model: FREE_MODEL_ID,
-      },
+      error: userMessage,
     });
   }
 };

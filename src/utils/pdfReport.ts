@@ -821,8 +821,54 @@ export async function generateInstitutionalPdf({
     y += 3.5;
   };
 
+  const renderEhrSynthesisBox = (summaryText: string) => {
+    const clean = stripMarkdownSyntax(summaryText);
+    if (!clean) return;
+
+    const fontSize = 8.6;
+    const lineFactor = 1.42;
+    const lineStep = fontSize * PT_TO_MM * lineFactor;
+    const padX = 5;
+    const wrapped = measureWrappedLines(clean, contentW - padX * 2 - 1, 'helvetica', 'normal', fontSize);
+    if (wrapped.length === 0) return;
+
+    renderSectionHeading('Síntesis para Ficha Clínica Electrónica', false);
+
+    const boxH = wrapped.length * lineStep + 7;
+    if (boxH <= bottomLimit - topMargin - 10) {
+      ensureSpace(boxH + 4);
+      const boxTop = y - 1.5;
+
+      doc.setFillColor(...palette.softBg);
+      doc.setDrawColor(...palette.mintBorder);
+      doc.setLineWidth(0.3);
+      doc.roundedRect(marginX, boxTop, contentW, boxH, 2, 2, 'FD');
+
+      // Subtle navy/primary left accent bar
+      doc.setFillColor(...palette.navy);
+      doc.rect(marginX, boxTop + 0.6, 1.4, boxH - 1.2, 'F');
+
+      let cursorY = boxTop + 5.0;
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(fontSize);
+      doc.setTextColor(...palette.ink);
+      wrapped.forEach((line) => {
+        doc.text(line, marginX + padX, cursorY);
+        cursorY += lineStep;
+      });
+
+      y = boxTop + boxH + 5;
+    } else {
+      drawLinesPaginated(wrapped, marginX, 'helvetica', 'normal', fontSize, palette.ink, lineFactor);
+      y += 4;
+    }
+  };
+
   // === RENDER FORMAL SECTIONS ===
   if (isNicuRadxReport(report)) {
+    if (report.sintesis_ficha_clinica) {
+      renderEhrSynthesisBox(report.sintesis_ficha_clinica);
+    }
     const hasCriticalAlert = !/sin alertas cr[ií]ticas inmediatas/i.test(
       report.alertas_criticas_seguridad
     );
