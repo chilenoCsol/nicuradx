@@ -303,7 +303,7 @@ export const SystematicReportView: React.FC<SystematicReportViewProps> = ({
           <Info className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
           <p className="leading-relaxed">
             Lectura generada con motor estándar gratuito (
-            {meta?.modelId || meta?.modelUsed || 'gemini-2.5-flash'}) — confirmar hallazgos sutiles
+            {meta?.modelUsed || meta?.modelId || 'gemini-3.5-flash'}) — confirmar hallazgos sutiles
             y posiciones de catéteres directamente en monitor PACS.
           </p>
         </div>

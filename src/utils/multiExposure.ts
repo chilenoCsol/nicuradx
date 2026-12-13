@@ -7,6 +7,8 @@ import type {
   MultiExposureChannel,
   PhasedAnalysisAssets,
   PhasedImageAsset,
+  TwoPhaseAnalysisAssets,
+  TwoPhaseImageAsset,
 } from '../types/radiology';
 
 const AP_CLAHE_MAX_WIDTH_PX = 1280;
@@ -1400,6 +1402,219 @@ export async function prepareMicroPhaseAssets(
     ...(lateralCrop ? { lateralCrop } : {}),
     metricasBasales,
     hasLateral: Boolean(lateralCrop),
+  };
+}
+
+const TWO_PHASE_DEVICE_JPEG_QUALITY = 0.85;
+const TWO_PHASE_PARENCHYMA_JPEG_QUALITY = 0.78;
+
+/**
+ * Builds consolidated 2-phase high-definition assets for active Gemini 3.5 free-tier models:
+ * - Phase 1 (Devices & Calibration): only the specialized crops (800–896px, JPEG 0.85) matching
+ *   checked invasive devices, with anti-moiré luminance and API-only DER/IZQ + Y10..Y90 ruler.
+ * - Phase 2 (Parenchyma & Final Dictamen): AP parenchymal window (896px, JPEG 0.78), optional
+ *   Lateral projection (896px, JPEG 0.78), and Canvas JS basal radiodensity metrics.
+ */
+export async function prepareTwoPhaseAssets(
+  apDataUrl: string,
+  context: ClinicalContext,
+  lateralDataUrl?: string
+): Promise<TwoPhaseAnalysisAssets> {
+  const apImg = await loadHtmlImage(apDataUrl);
+  const lateralImg = lateralDataUrl ? await loadHtmlImage(lateralDataUrl) : null;
+
+  const fullBox: [number, number, number, number] = [0, 0, 1000, 1000];
+  const checked = new Set(context.dispositivosPresentes ?? []);
+  const support = context.soporteRespiratorio || 'Sin apoyo';
+
+  const needAirway = checked.has('tet') || support === 'VMI' || support === 'VAFO';
+  const needClavicleVcs =
+    checked.has('picc') ||
+    checked.has('cvc_arrow') ||
+    checked.has('cvc_broviac') ||
+    checked.has('ecmo');
+  const needThoracoAbdominal =
+    checked.has('sonda_gastrica') ||
+    checked.has('drenaje_pleural') ||
+    checked.has('cvu') ||
+    checked.has('cau') ||
+    checked.has('prisma') ||
+    checked.has('otros');
+
+  // 1) Airway & TET crop: y 0%..52%, x 12%..88% (800px, JPEG 0.85)
+  // High exposure (brightness +14%, contrast +48%, gamma 0.82) + partial negative inversion
+  let airwayCrop: TwoPhaseImageAsset | undefined;
+  if (needAirway) {
+    const box: [number, number, number, number] = [0, 120, 520, 880];
+    const { cleanGray, width, height } = extractCropLuminance(apImg, box, 800);
+    const highExp = new Uint8Array(cleanGray.length);
+    for (let i = 0; i < cleanGray.length; i++) {
+      const gammaVal = Math.pow(cleanGray[i] / 255, 0.82) * 255;
+      highExp[i] = clampByte(((gammaVal - 128) * 1.48 + 128) * 1.14);
+    }
+    const sharp = applyUnsharpMask(highExp, width, height, 0.85);
+    const partialNeg = new Uint8Array(sharp.length);
+    for (let i = 0; i < sharp.length; i++) {
+      const inv = 255 - sharp[i];
+      partialNeg[i] = clampByte(inv * 0.8 + (240 - sharp[i] * 0.72) * 0.2);
+    }
+    const encoded = encodeApiGrayscaleCanvas(
+      partialNeg,
+      width,
+      height,
+      box,
+      'AP',
+      TWO_PHASE_DEVICE_JPEG_QUALITY
+    );
+    airwayCrop = {
+      id: 'airwayCrop',
+      label: 'Recorte Vía Aérea y TET (y 0–52%, x 12–88%)',
+      projection: 'AP',
+      base64Data: encoded.base64Data,
+      mimeType: 'image/jpeg',
+      width: encoded.width,
+      height: encoded.height,
+      cropBox: box,
+    };
+  }
+
+  // 2) Clavicles & VCS crop: y 4%..58%, x 6%..94% (864px, JPEG 0.85)
+  // Bone underexposure (brightness -14%, gamma 1.45) + CLAHE 12×12 + tubular White Top-Hat
+  let clavicleVcsCrop: TwoPhaseImageAsset | undefined;
+  if (needClavicleVcs) {
+    const box: [number, number, number, number] = [40, 60, 580, 940];
+    const { cleanGray, width, height } = extractCropLuminance(apImg, box, 864);
+    const underExp = new Uint8Array(cleanGray.length);
+    for (let i = 0; i < cleanGray.length; i++) {
+      const gammaVal = Math.pow(cleanGray[i] / 255, 1.45) * 255;
+      underExp[i] = clampByte(gammaVal * 0.86);
+    }
+    const clahe12 = applyClahe(underExp, width, height, 12, 12, 2.8);
+    const topHatTubular = applyTubularWhiteTopHat(clahe12, width, height, 3, 1.15);
+    const encoded = encodeApiGrayscaleCanvas(
+      topHatTubular,
+      width,
+      height,
+      box,
+      'AP',
+      TWO_PHASE_DEVICE_JPEG_QUALITY
+    );
+    clavicleVcsCrop = {
+      id: 'clavicleVcsCrop',
+      label: 'Recorte Clavículas y VCS (y 4–58%, x 6–94%)',
+      projection: 'AP',
+      base64Data: encoded.base64Data,
+      mimeType: 'image/jpeg',
+      width: encoded.width,
+      height: encoded.height,
+      cropBox: box,
+    };
+  }
+
+  // 3) Continuous Thoraco-Abdominal / SOG & Lower Axis crop: y 6%..92%, x 15%..88% (896px, JPEG 0.85)
+  // Gamma 1.45 + CLAHE 12×12 to show uninterrupted SOG trajectory from esophagus to stomach + umbilical/lower axis
+  let thoracoAbdominalCrop: TwoPhaseImageAsset | undefined;
+  if (needThoracoAbdominal) {
+    const box: [number, number, number, number] = [60, 150, 920, 880];
+    const { cleanGray, width, height } = extractCropLuminance(apImg, box, 896);
+    const gamma145 = new Uint8Array(cleanGray.length);
+    for (let i = 0; i < cleanGray.length; i++) {
+      const gammaVal = Math.pow(cleanGray[i] / 255, 1.45) * 255;
+      gamma145[i] = clampByte(gammaVal);
+    }
+    const clahe12 = applyClahe(gamma145, width, height, 12, 12, 2.8);
+    const sharpened = applyUnsharpMask(clahe12, width, height, 0.72);
+    const encoded = encodeApiGrayscaleCanvas(
+      sharpened,
+      width,
+      height,
+      box,
+      'AP',
+      TWO_PHASE_DEVICE_JPEG_QUALITY
+    );
+    thoracoAbdominalCrop = {
+      id: 'thoracoAbdominalCrop',
+      label: 'Recorte Continuo SOG, Drenajes y Eje Umbilical/Lumbar (y 6–92%, x 15–88%)',
+      projection: 'AP',
+      base64Data: encoded.base64Data,
+      mimeType: 'image/jpeg',
+      width: encoded.width,
+      height: encoded.height,
+      cropBox: box,
+    };
+  }
+
+  // PHASE 2: AP Parenchymal Window (brightness +18%, contrast -22%, gamma 0.92, 896px, JPEG 0.78)
+  const { cleanGray: apBaseGray, width: apW, height: apH } = extractCropLuminance(
+    apImg,
+    fullBox,
+    896
+  );
+  const metricasBasales = computeBasalDensityAudit(apBaseGray, apW, apH);
+
+  const parenGray = new Uint8Array(apBaseGray.length);
+  for (let i = 0; i < apBaseGray.length; i++) {
+    const gammaVal = Math.pow(apBaseGray[i] / 255, 0.92) * 255;
+    const adjusted = ((gammaVal - 128) * 0.78 + 128) * 1.18;
+    parenGray[i] = clampByte(adjusted);
+  }
+  const encodedParen = encodeApiGrayscaleCanvas(
+    parenGray,
+    apW,
+    apH,
+    fullBox,
+    'AP',
+    TWO_PHASE_PARENCHYMA_JPEG_QUALITY
+  );
+  const parenchymaOverview: TwoPhaseImageAsset = {
+    id: 'parenchymaOverview',
+    label: 'Panorámica AP · Ventana Parenquimatosa',
+    projection: 'AP',
+    base64Data: encodedParen.base64Data,
+    mimeType: 'image/jpeg',
+    width: encodedParen.width,
+    height: encodedParen.height,
+    cropBox: fullBox,
+  };
+
+  // Optional Lateral Projection (896px, JPEG 0.78)
+  let lateralOverview: TwoPhaseImageAsset | undefined;
+  if (lateralImg) {
+    const { cleanGray, width, height } = extractCropLuminance(lateralImg, fullBox, 896);
+    const claheSoft = applyClahe(cleanGray, width, height, 8, 8, 1.8);
+    const encodedLat = encodeApiGrayscaleCanvas(
+      claheSoft,
+      width,
+      height,
+      fullBox,
+      'Lateral',
+      TWO_PHASE_PARENCHYMA_JPEG_QUALITY
+    );
+    lateralOverview = {
+      id: 'lateralOverview',
+      label: 'Proyección Lateral / Rayo Horizontal',
+      projection: 'Lateral',
+      base64Data: encodedLat.base64Data,
+      mimeType: 'image/jpeg',
+      width: encodedLat.width,
+      height: encodedLat.height,
+      cropBox: fullBox,
+    };
+  }
+
+  return {
+    phase1: {
+      ...(airwayCrop ? { airwayCrop } : {}),
+      ...(clavicleVcsCrop ? { clavicleVcsCrop } : {}),
+      ...(thoracoAbdominalCrop ? { thoracoAbdominalCrop } : {}),
+      hasPhase1Devices: Boolean(airwayCrop || clavicleVcsCrop || thoracoAbdominalCrop),
+    },
+    phase2: {
+      parenchymaOverview,
+      ...(lateralOverview ? { lateralOverview } : {}),
+      metricasBasales,
+    },
+    hasLateral: Boolean(lateralOverview),
   };
 }
 

@@ -371,6 +371,32 @@ export interface MicroPhaseAssets {
   hasLateral: boolean;
 }
 
+export interface TwoPhaseImageAsset {
+  id: 'airwayCrop' | 'clavicleVcsCrop' | 'thoracoAbdominalCrop' | 'parenchymaOverview' | 'lateralOverview';
+  label: string;
+  projection: 'AP' | 'Lateral';
+  base64Data: string;
+  mimeType: 'image/jpeg';
+  width: number;
+  height: number;
+  cropBox: [number, number, number, number];
+}
+
+export interface TwoPhaseAnalysisAssets {
+  phase1: {
+    airwayCrop?: TwoPhaseImageAsset;
+    clavicleVcsCrop?: TwoPhaseImageAsset;
+    thoracoAbdominalCrop?: TwoPhaseImageAsset;
+    hasPhase1Devices: boolean;
+  };
+  phase2: {
+    parenchymaOverview: TwoPhaseImageAsset;
+    lateralOverview?: TwoPhaseImageAsset;
+    metricasBasales: BasalDensityMetrics;
+  };
+  hasLateral: boolean;
+}
+
 export interface PhasedAnalysisAssets {
   phase1: {
     apClaheOverview: PhasedImageAsset;

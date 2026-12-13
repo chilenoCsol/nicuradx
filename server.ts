@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
   processAnalyzeRadiographRequest,
-  type MicroPhaseRequestBody,
+  type TwoPhaseAnalyzeRequestBody,
 } from './netlify/functions/analyze-radiograph.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -27,13 +27,13 @@ async function startServer() {
   }
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'NeoRad UPC' });
+    res.json({ status: 'ok', service: 'NeoRad UPC', engine: 'gemini-3.5-2phase' });
   });
 
   app.post('/api/analyze-radiograph', async (req, res) => {
     req.setTimeout(240_000);
     res.setTimeout(240_000);
-    const result = await processAnalyzeRadiographRequest(req.body as MicroPhaseRequestBody);
+    const result = await processAnalyzeRadiographRequest(req.body as TwoPhaseAnalyzeRequestBody);
     res.status(result.statusCode).json(result.payload);
   });
 

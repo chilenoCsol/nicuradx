@@ -14,7 +14,8 @@ import { ClinicalContextForm } from './components/ClinicalContextForm';
 import { SystematicReportView } from './components/SystematicReportView';
 import {
   ReportProgressConsole,
-  type MicroPhaseConsoleStep,
+  type AnalysisConsoleStep,
+  type TwoPhaseStageId,
 } from './components/ReportProgressConsole';
 import {
   RADIOLOGY_REFERENCES,
@@ -27,13 +28,10 @@ import {
   type AnalysisResponseMeta,
   type AnyRadiologyReport,
   type ClinicalContext,
-  type MicroPhaseImageAsset,
-  type MicroPhaseKey,
-  type MicroPhaseNumber,
   type RadiographImage,
   type SavedStudyRecord,
 } from './types/radiology';
-import { prepareMicroPhaseAssets } from './utils/multiExposure';
+import { prepareTwoPhaseAssets } from './utils/multiExposure';
 
 type ActiveTab = 'estudio' | 'protocolo' | 'historial' | 'referencias';
 
@@ -48,20 +46,61 @@ const INITIAL_CONTEXT: ClinicalContext = {
 
 const HISTORY_STORAGE_KEY = 'nicu_radx_history_v1';
 
-// 7.5 s cooldown between active micro-phase calls (< 8 req/min to avoid free-tier 429; ~35–48 s total)
-const MICRO_PHASE_COOLDOWN_MS = 7_500;
+// Mandatory 12 s pause between Phase 1 (Devices) and Phase 2 (Parenchyma & Final Report)
+const TWO_PHASE_COOLDOWN_MS = 12_000;
 
-// Isolated micro-phase automatic retry wait (12 s, up to 2 retries on transient 429/502/503/504)
-const MICRO_PHASE_RETRY_DELAY_MS = 12_000;
-const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+// Isolated phase automatic retry wait (12 s, up to 2 retries on transient 429/500/502/503/504)
+const PHASE_RETRY_DELAY_MS = 12_000;
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 const RETRY_CONSOLE_LEGEND = 'Reequilibrando ventana de muestreo radiográfico...';
 
-interface ActiveMicroPhaseTask {
-  phase: MicroPhaseNumber;
-  phaseKey: MicroPhaseKey;
+const FOUR_VISIBLE_STAGES: Array<{
+  stage: TwoPhaseStageId;
   title: string;
   detail: string;
-  imageAsset?: MicroPhaseImageAsset;
+}> = [
+  {
+    stage: 1,
+    title: 'Calibración vertebral y vía aérea',
+    detail: 'Referencia vertebral C7–L5, arcos costales y margen de seguridad del TET',
+  },
+  {
+    stage: 2,
+    title: 'Penetración ósea 3× en clavículas y accesos',
+    detail: 'Clavículas, VCS, trayecto de sonda gástrica y eje umbilical/lumbar',
+  },
+  {
+    stage: 3,
+    title: 'Análisis parenquimatoso y silueta cardíaca',
+    detail: 'Parénquima pulmonar lóbulo por lóbulo, silueta cardiomediastínica, pleura y abdomen',
+  },
+  {
+    stage: 4,
+    title: 'Integración vectorial y dictamen final',
+    detail: 'Correlación clínica, reconciliación de dispositivos y dictamen médico formal',
+  },
+];
+
+function buildConsoleSteps(
+  activeIdx: number,
+  phase1Skipped: boolean,
+  allDone = false
+): AnalysisConsoleStep[] {
+  return FOUR_VISIBLE_STAGES.map((item, idx) => {
+    if (allDone) {
+      return {
+        ...item,
+        status: phase1Skipped && idx < 2 ? 'skipped' : 'completed',
+      };
+    }
+    if (phase1Skipped && idx < 2) {
+      return { ...item, status: 'skipped' };
+    }
+    return {
+      ...item,
+      status: idx < activeIdx ? 'completed' : idx === activeIdx ? 'active' : 'pending',
+    };
+  });
 }
 
 class PhaseHttpError extends Error {
@@ -131,7 +170,7 @@ export function App() {
   const [reportMeta, setReportMeta] = useState<AnalysisResponseMeta | null>(null);
   const [reportTimestamp, setReportTimestamp] = useState<string>('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
-  const [consoleSteps, setConsoleSteps] = useState<MicroPhaseConsoleStep[]>([]);
+  const [consoleSteps, setConsoleSteps] = useState<AnalysisConsoleStep[]>([]);
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [statusOverrideLegend, setStatusOverrideLegend] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -316,17 +355,17 @@ export function App() {
           setStatusOverrideLegend(RETRY_CONSOLE_LEGEND);
 
           if (runId !== undefined) {
-            await sleepCancellable(MICRO_PHASE_RETRY_DELAY_MS, runId);
+            await sleepCancellable(PHASE_RETRY_DELAY_MS, runId);
           } else {
             await new Promise<void>((resolve) =>
-              window.setTimeout(resolve, MICRO_PHASE_RETRY_DELAY_MS)
+              window.setTimeout(resolve, PHASE_RETRY_DELAY_MS)
             );
           }
         }
       }
 
       throw new Error(
-        'No se pudo completar la micro-fase tras los reintentos automáticos.'
+        'No se pudo completar la fase de análisis tras los reintentos automáticos.'
       );
     },
     [postPhaseRequest, sleepCancellable]
@@ -345,14 +384,9 @@ export function App() {
       setReportMeta(null);
       setReportTimestamp('');
       setActiveStepIndex(0);
-      setConsoleSteps([
-        {
-          phase: 1,
-          title: 'Calibración vertebral',
-          detail: 'Preparando micro-recortes anatómicos y referencia vertebral C7–L5',
-          status: 'active',
-        },
-      ]);
+      setConsoleSteps(buildConsoleSteps(0, false));
+
+      let stage4Timer: number | null = null;
 
       try {
         const primaryApIndex = Math.max(
@@ -367,8 +401,8 @@ export function App() {
           (img) => img.projection === 'Lateral' || img.projection === 'Rayo Horizontal'
         );
 
-        // Local Canvas optical packaging: 1 lightweight image (768–896px) per active micro-phase
-        const assets = await prepareMicroPhaseAssets(
+        // Local Canvas optical packaging: 2 specialized phases (high-def crops for Phase 1, parenchymal AP + Lateral for Phase 2)
+        const assets = await prepareTwoPhaseAssets(
           primaryAp.dataUrl,
           targetContext,
           lateralImg?.dataUrl
@@ -377,189 +411,104 @@ export function App() {
 
         const enrichedContext: ClinicalContext = {
           ...targetContext,
-          metricasBasales: assets.metricasBasales,
+          metricasBasales: assets.phase2.metricasBasales,
         };
 
-        const checkedDevices = new Set(targetContext.dispositivosPresentes ?? []);
-        const hasExplicitLowerVascular =
-          checkedDevices.has('cvu') ||
-          checkedDevices.has('cau') ||
-          checkedDevices.has('prisma');
-        const hasPiccMarked = checkedDevices.has('picc');
+        const hasPhase1Devices = assets.phase1.hasPhase1Devices;
+        const phase1Skipped = !hasPhase1Devices;
 
-        // Dynamically build queue in strict anatomical evaluation order:
-        // 1) calib -> 2) airway -> 3) tubes_drains (locks SOG path first) -> 4) clavicle_vcs -> 5) lumbar_umbilical (conditional) -> 6) parenchyma -> 7) lateral -> 8) synthesis
-        const activeQueue: ActiveMicroPhaseTask[] = [
-          {
+        let phase1Result: Record<string, unknown> | null = null;
+        let phase1ModelId: string | undefined;
+        let phase1ModelUsed: string | undefined;
+
+        if (hasPhase1Devices) {
+          // PHASE 1: Vertebral calibration & invasive devices (airwayCrop, clavicleVcsCrop, thoracoAbdominalCrop)
+          setActiveStepIndex(0);
+          setConsoleSteps(buildConsoleSteps(0, false));
+
+          const phase1Payload: Record<string, unknown> = {
             phase: 1,
-            phaseKey: 'calib',
-            title: 'Calibración vertebral',
-            detail: 'Calidad técnica, arcos costales y mapa vertebral C7–L5',
-            imageAsset: assets.overviewCalib,
-          },
-        ];
-
-        if (assets.airwayCrop) {
-          activeQueue.push({
-            phase: 2,
-            phaseKey: 'airway',
-            title: 'Vía aérea y TET',
-            detail: 'Relación de TET frente a clavículas mediales (T1) y carina (T4)',
-            imageAsset: assets.airwayCrop,
-          });
-        }
-        if (assets.tubesDrainCrop) {
-          activeQueue.push({
-            phase: 5,
-            phaseKey: 'tubes_drains',
-            title: 'Sondas y drenajes',
-            detail: 'Trayecto esofágico continuo hasta cámara gástrica y drenajes torácicos',
-            imageAsset: assets.tubesDrainCrop,
-          });
-        }
-        if (assets.clavicleVcsCrop) {
-          activeQueue.push({
-            phase: 3,
-            phaseKey: 'clavicle_vcs',
-            title: 'Cintura escapular y VCS',
-            detail: 'Realce óseo y tubular sobre clavículas, subclavias y vena cava superior',
-            imageAsset: assets.clavicleVcsCrop,
-          });
-        }
-        if (assets.lumbarUmbilicalCrop && (hasExplicitLowerVascular || hasPiccMarked)) {
-          activeQueue.push({
-            phase: 4,
-            phaseKey: 'lumbar_umbilical',
-            title: 'Eje umbilical y lumbar',
-            detail: 'Continuidad de CVU, CAU, PRISMA o PICC inferior en VCI derecha (T8–L5)',
-            imageAsset: assets.lumbarUmbilicalCrop,
-          });
-        }
-
-        activeQueue.push({
-          phase: 6,
-          phaseKey: 'parenchyma',
-          title: 'Análisis tisular',
-          detail: 'Cardiomediastino, parénquima lóbulo por lóbulo, pleura, abdomen y marco óseo',
-          imageAsset: assets.parenchymaOverview,
-        });
-
-        if (assets.lateralCrop) {
-          activeQueue.push({
-            phase: 7,
-            phaseKey: 'lateral',
-            title: 'Proyección lateral',
-            detail: 'Signo de la Columna, espacio retroesternal y profundidad anteroposterior',
-            imageAsset: assets.lateralCrop,
-          });
-        }
-
-        activeQueue.push({
-          phase: 8,
-          phaseKey: 'synthesis',
-          title: 'Integración vectorial',
-          detail: 'Correlación clínica, reconciliación de dispositivos y dictamen formal',
-        });
-
-        const buildConsoleState = (
-          currentIdx: number,
-          markAllDone = false
-        ): MicroPhaseConsoleStep[] =>
-          activeQueue.map((task, idx) => ({
-            phase: task.phase,
-            title: task.title,
-            detail: task.detail,
-            status: markAllDone
-              ? 'completed'
-              : idx < currentIdx
-                ? 'completed'
-                : idx === currentIdx
-                  ? 'active'
-                  : 'pending',
-          }));
-
-        setConsoleSteps(buildConsoleState(0));
-        setActiveStepIndex(0);
-
-        const accumulatedResults: Record<string, Record<string, unknown>> = {};
-        let finalReport: AnyRadiologyReport | null = null;
-        let finalMeta: AnalysisResponseMeta | null = null;
-
-        for (let idx = 0; idx < activeQueue.length; idx++) {
-          const task = activeQueue[idx];
-
-          setActiveStepIndex(idx);
-          setConsoleSteps(buildConsoleState(idx));
-
-          const basePayload: Record<string, unknown> = {
-            phase: task.phase,
-            phaseKey: task.phaseKey,
-            imageBase64: task.phase === 8 ? null : task.imageAsset?.base64Data ?? null,
-            ...(task.phase === 1 ? { overviewCalib: assets.overviewCalib.base64Data } : {}),
-            mimeType: 'image/jpeg',
-            ...(task.imageAsset?.cropBox ? { cropBox: task.imageAsset.cropBox } : {}),
-            ...(task.phase === 6 ? { metricasBasales: assets.metricasBasales } : {}),
+            ...(assets.phase1.airwayCrop ? { airwayCrop: assets.phase1.airwayCrop } : {}),
+            ...(assets.phase1.clavicleVcsCrop
+              ? { clavicleVcsCrop: assets.phase1.clavicleVcsCrop }
+              : {}),
+            ...(assets.phase1.thoracoAbdominalCrop
+              ? { thoracoAbdominalCrop: assets.phase1.thoracoAbdominalCrop }
+              : {}),
             hasLateral: assets.hasLateral,
             originalProjectionCount: targetImages.length,
             region: primaryAp.region,
             context: enrichedContext,
-            priorFindings: accumulatedResults,
           };
 
-          if (task.phase === 8) {
-            const phase8Payload = await runPhaseWithRetry<{
-              report?: AnyRadiologyReport;
-              meta?: AnalysisResponseMeta;
-            }>(basePayload, 2, runId);
+          const p1Resp = await runPhaseWithRetry<{
+            phaseResult?: Record<string, unknown>;
+            meta?: { modelId?: string; modelUsed?: string };
+          }>(phase1Payload, 2, runId);
 
-            if (!phase8Payload.report) {
-              throw new Error('[Fase 8] El servidor devolvió un dictamen vacío o incompleto.');
-            }
-            finalReport = phase8Payload.report;
-            finalMeta = phase8Payload.meta ?? null;
-          } else {
-            const payload = await runPhaseWithRetry<{
-              phaseResult?: Record<string, unknown>;
-              meta?: AnalysisResponseMeta;
-            }>(basePayload, 2, runId);
-
-            if (!payload.phaseResult) {
-              throw new Error(
-                `[Fase ${task.phase}] El servidor devolvió un resultado parcial incompleto.`
-              );
-            }
-            accumulatedResults[`phase${task.phase}`] = payload.phaseResult;
-
-            // Short-circuit lumbar_umbilical if clavicle_vcs did NOT explicitly report piccUpperDetected: false
-            // and no explicit lower access (CVU, CAU, PRISMA) was requested.
-            if (task.phaseKey === 'clavicle_vcs') {
-              const shouldRunLumbar =
-                hasExplicitLowerVascular ||
-                (hasPiccMarked && payload.phaseResult.piccUpperDetected === false);
-              if (!shouldRunLumbar) {
-                const lumbarIdx = activeQueue.findIndex(
-                  (item) => item.phaseKey === 'lumbar_umbilical'
-                );
-                if (lumbarIdx > idx) {
-                  activeQueue.splice(lumbarIdx, 1);
-                  setConsoleSteps(buildConsoleState(idx));
-                }
-              }
-            }
-
-            const isLastTask = idx === activeQueue.length - 1;
-            // Mandatory 7.5 s cooldown between active requests (< 8 req/min to prevent 429)
-            if (!isLastTask) {
-              await sleepCancellable(MICRO_PHASE_COOLDOWN_MS, runId);
-            }
+          if (!p1Resp.phaseResult) {
+            throw new Error(
+              '[Fase 1] El servidor devolvió un resultado parcial incompleto para los dispositivos.'
+            );
           }
+
+          phase1Result = p1Resp.phaseResult;
+          phase1ModelId = p1Resp.meta?.modelId;
+          phase1ModelUsed = p1Resp.meta?.modelUsed;
+
+          // Advance visual stage to Stage 2 during mandatory 12 s pause between Phase 1 and Phase 2
+          setActiveStepIndex(1);
+          setConsoleSteps(buildConsoleSteps(1, false));
+          await sleepCancellable(TWO_PHASE_COOLDOWN_MS, runId);
         }
 
-        if (!finalReport) {
-          throw new Error('[Fase 8] No se pudo construir el informe radiológico final.');
+        // PHASE 2: Parenchymal AP + optional Lateral + basal metrics + Phase 1 integration -> Final Report
+        setActiveStepIndex(2);
+        setConsoleSteps(buildConsoleSteps(2, phase1Skipped));
+
+        // Smooth visual progression into Stage 4 while Phase 2 generates the integrated final report
+        stage4Timer = window.setTimeout(() => {
+          if (analysisRunIdRef.current === runId) {
+            setActiveStepIndex(3);
+            setConsoleSteps(buildConsoleSteps(3, phase1Skipped));
+          }
+        }, 4_500);
+
+        const phase2Payload: Record<string, unknown> = {
+          phase: 2,
+          parenchymaOverview: assets.phase2.parenchymaOverview,
+          ...(assets.phase2.lateralOverview
+            ? { lateralOverview: assets.phase2.lateralOverview }
+            : {}),
+          metricasBasales: assets.phase2.metricasBasales,
+          phase1Result,
+          ...(phase1ModelId ? { phase1ModelId } : {}),
+          ...(phase1ModelUsed ? { phase1ModelUsed } : {}),
+          hasLateral: assets.hasLateral,
+          originalProjectionCount: targetImages.length,
+          region: primaryAp.region,
+          context: enrichedContext,
+        };
+
+        const phase2Resp = await runPhaseWithRetry<{
+          report?: AnyRadiologyReport;
+          meta?: AnalysisResponseMeta;
+        }>(phase2Payload, 2, runId);
+
+        if (stage4Timer !== null) {
+          window.clearTimeout(stage4Timer);
+          stage4Timer = null;
         }
 
-        setConsoleSteps(buildConsoleState(activeQueue.length - 1, true));
+        if (!phase2Resp.report) {
+          throw new Error('[Fase 2] El servidor devolvió un dictamen radiológico vacío o incompleto.');
+        }
+
+        const finalReport = phase2Resp.report;
+        const finalMeta = phase2Resp.meta ?? null;
+
+        setActiveStepIndex(3);
+        setConsoleSteps(buildConsoleSteps(3, phase1Skipped, true));
         await sleepCancellable(300, runId);
 
         const nowLabel = new Date().toLocaleString('es-CL', {
@@ -602,6 +551,10 @@ export function App() {
         const rawErr = (err as Error)?.message?.trim() || String(err || '');
         setErrorMsg(rawErr || 'Error desconocido al ejecutar el análisis radiológico.');
       } finally {
+        if (stage4Timer !== null) {
+          window.clearTimeout(stage4Timer);
+          stage4Timer = null;
+        }
         if (analysisRunIdRef.current === runId) {
           setStatusOverrideLegend(null);
           setIsAnalyzing(false);
