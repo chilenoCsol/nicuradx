@@ -249,14 +249,30 @@ interface ClinicalContextInput {
 
 export interface MicroPhaseRequestBody {
   phase?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+  phaseKey?: string;
+  imageBase64?: string | null;
+  mimeType?: string;
+  cropBox?: [number, number, number, number];
   imageAsset?: MicroPhaseImageInput;
+  overviewCalib?: string | MicroPhaseImageInput;
+  airwayCrop?: string | MicroPhaseImageInput;
+  clavicleVcsCrop?: string | MicroPhaseImageInput;
+  lumbarUmbilicalCrop?: string | MicroPhaseImageInput;
+  tubesDrainCrop?: string | MicroPhaseImageInput;
+  parenchymaOverview?: string | MicroPhaseImageInput;
+  lateralCrop?: string | MicroPhaseImageInput;
+  apClaheOverview?: string | MicroPhaseImageInput;
+  assets?: Record<string, string | MicroPhaseImageInput | undefined>;
+  images?: Array<string | MicroPhaseImageInput>;
   metricasBasales?: BasalDensityMetricsInput;
   /** Partial JSON results accumulated from prior active micro-phases */
+  priorFindings?: Record<string, Record<string, unknown> | null | undefined>;
   phaseResults?: Record<string, Record<string, unknown> | null | undefined>;
   originalProjectionCount?: number;
   hasLateral?: boolean;
   region?: string;
   context?: ClinicalContextInput;
+  [key: string]: unknown;
 }
 
 interface ReportedDeviceSpec {
@@ -994,25 +1010,114 @@ async function generateWithModelCascade(params: {
   throw new PhaseCascadeError(diagnosticMessage, lastHttpStatus, attemptDetails);
 }
 
-function isValidImageAsset(asset?: MicroPhaseImageInput): asset is MicroPhaseImageInput {
-  return Boolean(asset && typeof asset.base64Data === 'string' && asset.base64Data.trim().length >= 64);
+function cleanPureBase64(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const stripped = trimmed
+    .replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, '')
+    .replace(/\s+/g, '');
+  return stripped.length > 100 ? stripped : null;
+}
+
+function extractBase64FromCandidate(candidate: unknown): {
+  base64Data: string;
+  mimeType?: string;
+  cropBox?: [number, number, number, number];
+} | null {
+  if (!candidate) return null;
+  if (typeof candidate === 'string') {
+    const clean = cleanPureBase64(candidate);
+    return clean ? { base64Data: clean } : null;
+  }
+  if (typeof candidate === 'object') {
+    const obj = candidate as Record<string, unknown>;
+    const clean =
+      cleanPureBase64(obj.base64Data) ??
+      cleanPureBase64(obj.data) ??
+      cleanPureBase64(obj.dataUrl) ??
+      cleanPureBase64(obj.imageBase64);
+    if (!clean) return null;
+    const mimeType = typeof obj.mimeType === 'string' && obj.mimeType.trim() ? obj.mimeType.trim() : undefined;
+    const cropBox =
+      Array.isArray(obj.cropBox) && obj.cropBox.length === 4
+        ? (obj.cropBox as [number, number, number, number])
+        : undefined;
+    return { base64Data: clean, mimeType, cropBox };
+  }
+  return null;
+}
+
+/**
+ * Tolerant image resolver for micro-phases 1..7.
+ * Searches body.imageBase64, body[specificKey], body[specificKey].base64Data,
+ * body.imageAsset, body.assets[specificKey], body.assets[specificKey].base64Data,
+ * and body.images[0] (and legacy apClaheOverview on Phase 1), automatically
+ * stripping any "data:image/...;base64," header.
+ */
+export function resolvePhaseImageBase64(
+  body: MicroPhaseRequestBody,
+  specificKey: string
+): {
+  base64Data: string;
+  mimeType: string;
+  cropBox?: [number, number, number, number];
+} | null {
+  const candidates: unknown[] = [
+    body.imageBase64,
+    body[specificKey],
+    body.imageAsset,
+    body.assets?.[specificKey],
+    Array.isArray(body.images) ? body.images[0] : undefined,
+    specificKey === 'overviewCalib' ? body.apClaheOverview : undefined,
+  ];
+
+  for (const candidate of candidates) {
+    const extracted = extractBase64FromCandidate(candidate);
+    if (extracted) {
+      const mimeType =
+        extracted.mimeType ||
+        (typeof body.mimeType === 'string' && body.mimeType.trim()
+          ? body.mimeType.trim()
+          : 'image/jpeg');
+      const cropBox =
+        extracted.cropBox ||
+        (Array.isArray(body.cropBox) && body.cropBox.length === 4
+          ? (body.cropBox as [number, number, number, number])
+          : undefined);
+      return {
+        base64Data: extracted.base64Data,
+        mimeType,
+        cropBox,
+      };
+    }
+  }
+
+  return null;
 }
 
 function estimateBase64Bytes(base64: string): number {
   return Math.round((base64.trim().length * 3) / 4);
 }
 
-function buildSingleImagePart(asset: MicroPhaseImageInput): Part {
+function buildSingleImagePart(base64Data: string, mimeType = 'image/jpeg'): Part {
   return {
     inlineData: {
-      mimeType: asset.mimeType || 'image/jpeg',
-      data: asset.base64Data,
+      mimeType,
+      data: base64Data,
     },
   };
 }
 
+function getPriorFindings(
+  body: MicroPhaseRequestBody
+): Record<string, Record<string, unknown> | null | undefined> {
+  return body.priorFindings ?? body.phaseResults ?? {};
+}
+
 function getVertebralMapSummary(body: MicroPhaseRequestBody): string {
-  const p1 = body.phaseResults?.phase1 as Record<string, unknown> | undefined;
+  const pr = getPriorFindings(body);
+  const p1 = pr.phase1 as Record<string, unknown> | undefined;
   const map = typeof p1?.mapa_vertebral_y === 'string' ? p1.mapa_vertebral_y.trim() : '';
   return map || 'Usar marcas Y10..Y90 en la imagen (1ª costilla/clavículas mediales=T1, carina=T4, diafragma=T8–T9, T12, L1–L5).';
 }
@@ -1026,8 +1131,8 @@ async function handlePhase1(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const asset = body.imageAsset;
-  if (!isValidImageAsset(asset)) {
+  const resolved = resolvePhaseImageBase64(body, 'overviewCalib');
+  if (!resolved) {
     return {
       statusCode: 400,
       payload: { error: '[Fase 1 · HTTP 400] Falta la panorámica AP calibrada (overviewCalib).' },
@@ -1046,7 +1151,7 @@ Devuelve JSON plano (2 claves STRING):
     ai,
     phaseNumber: 1,
     models: VISUAL_MICRO_MODELS,
-    parts: [buildSingleImagePart(asset), { text: prompt }],
+    parts: [buildSingleImagePart(resolved.base64Data, resolved.mimeType), { text: prompt }],
     systemInstruction: SYS_PHASE1_CALIB,
     responseSchema: PHASE1_CALIB_SCHEMA,
   });
@@ -1063,7 +1168,7 @@ Devuelve JSON plano (2 claves STRING):
         modelId,
         modelUsed,
         imagesSent: 1,
-        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(resolved.base64Data) / 1024)),
       },
     },
   };
@@ -1074,8 +1179,8 @@ async function handlePhase2(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const asset = body.imageAsset;
-  if (!isValidImageAsset(asset)) {
+  const resolved = resolvePhaseImageBase64(body, 'airwayCrop');
+  if (!resolved) {
     return {
       statusCode: 400,
       payload: { error: '[Fase 2 · HTTP 400] Falta el recorte de vía aérea (airwayCrop).' },
@@ -1084,7 +1189,7 @@ async function handlePhase2(
 
   const ctx = body.context ?? {};
   const refVertebral = getVertebralRefLabel(ctx.pesoGramos);
-  const box = asset.cropBox ?? [0, 120, 520, 880];
+  const box = resolved.cropBox ?? [0, 120, 520, 880];
   const prompt = `MICRO-FASE 2 · VÍA AÉREA Y TET (RECUADRO GLOBAL AP [${box.join(',')}])
 Peso: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'N/I'} (1 vértebra ~ ${refVertebral}) · Soporte: ${ctx.soporteRespiratorio || 'VMI/TET'}.
 Mapa vertebral previo: ${getVertebralMapSummary(body)}
@@ -1099,7 +1204,7 @@ Devuelve JSON plano (4 claves STRING):
     ai,
     phaseNumber: 2,
     models: VISUAL_MICRO_MODELS,
-    parts: [buildSingleImagePart(asset), { text: prompt }],
+    parts: [buildSingleImagePart(resolved.base64Data, resolved.mimeType), { text: prompt }],
     systemInstruction: SYS_PHASE2_AIRWAY,
     responseSchema: PHASE2_AIRWAY_SCHEMA,
   });
@@ -1120,7 +1225,7 @@ Devuelve JSON plano (4 claves STRING):
         modelId,
         modelUsed,
         imagesSent: 1,
-        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(resolved.base64Data) / 1024)),
       },
     },
   };
@@ -1131,8 +1236,8 @@ async function handlePhase3(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const asset = body.imageAsset;
-  if (!isValidImageAsset(asset)) {
+  const resolved = resolvePhaseImageBase64(body, 'clavicleVcsCrop');
+  if (!resolved) {
     return {
       statusCode: 400,
       payload: { error: '[Fase 3 · HTTP 400] Falta el recorte clavicular/VCS (clavicleVcsCrop).' },
@@ -1150,7 +1255,7 @@ async function handlePhase3(
     .filter(Boolean)
     .join(', ');
 
-  const box = asset.cropBox ?? [40, 60, 580, 940];
+  const box = resolved.cropBox ?? [40, 60, 580, 940];
   const prompt = `MICRO-FASE 3 · CLAVÍCULAS Y VCS (RECUADRO GLOBAL AP [${box.join(',')}])
 Dispositivos consignados a rastrear: ${targets || 'Acceso vascular superior'}.
 Mapa vertebral previo: ${getVertebralMapSummary(body)}
@@ -1165,7 +1270,7 @@ Devuelve JSON plano (4 claves STRING):
     ai,
     phaseNumber: 3,
     models: VISUAL_MICRO_MODELS,
-    parts: [buildSingleImagePart(asset), { text: prompt }],
+    parts: [buildSingleImagePart(resolved.base64Data, resolved.mimeType), { text: prompt }],
     systemInstruction: SYS_PHASE3_CLAVICLE_VCS,
     responseSchema: PHASE3_CLAVICLE_VCS_SCHEMA,
   });
@@ -1188,7 +1293,7 @@ Devuelve JSON plano (4 claves STRING):
         modelId,
         modelUsed,
         imagesSent: 1,
-        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(resolved.base64Data) / 1024)),
       },
     },
   };
@@ -1199,8 +1304,8 @@ async function handlePhase4(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const asset = body.imageAsset;
-  if (!isValidImageAsset(asset)) {
+  const resolved = resolvePhaseImageBase64(body, 'lumbarUmbilicalCrop');
+  if (!resolved) {
     return {
       statusCode: 400,
       payload: { error: '[Fase 4 · HTTP 400] Falta el recorte lumbar/umbilical (lumbarUmbilicalCrop).' },
@@ -1218,7 +1323,7 @@ async function handlePhase4(
     .filter(Boolean)
     .join(', ');
 
-  const box = asset.cropBox ?? [350, 180, 940, 820];
+  const box = resolved.cropBox ?? [350, 180, 940, 820];
   const prompt = `MICRO-FASE 4 · EJE LUMBAR Y UMBILICAL T8–L5 (RECUADRO GLOBAL AP [${box.join(',')}])
 Dispositivos consignados a rastrear: ${targets || 'Accesos umbilicales/lumbares'}.
 Mapa vertebral previo: ${getVertebralMapSummary(body)}
@@ -1233,7 +1338,7 @@ Devuelve JSON plano (4 claves STRING):
     ai,
     phaseNumber: 4,
     models: VISUAL_MICRO_MODELS,
-    parts: [buildSingleImagePart(asset), { text: prompt }],
+    parts: [buildSingleImagePart(resolved.base64Data, resolved.mimeType), { text: prompt }],
     systemInstruction: SYS_PHASE4_LUMBAR_UMBILICAL,
     responseSchema: PHASE4_LUMBAR_UMBILICAL_SCHEMA,
   });
@@ -1256,7 +1361,7 @@ Devuelve JSON plano (4 claves STRING):
         modelId,
         modelUsed,
         imagesSent: 1,
-        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(resolved.base64Data) / 1024)),
       },
     },
   };
@@ -1267,8 +1372,8 @@ async function handlePhase5(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const asset = body.imageAsset;
-  if (!isValidImageAsset(asset)) {
+  const resolved = resolvePhaseImageBase64(body, 'tubesDrainCrop');
+  if (!resolved) {
     return {
       statusCode: 400,
       payload: { error: '[Fase 5 · HTTP 400] Falta el recorte de sondas/drenajes (tubesDrainCrop).' },
@@ -1287,7 +1392,7 @@ async function handlePhase5(
     .filter(Boolean)
     .join(', ');
 
-  const box = asset.cropBox ?? [250, 100, 850, 900];
+  const box = resolved.cropBox ?? [250, 100, 850, 900];
   const prompt = `MICRO-FASE 5 · SONDAS Y DRENAJES (RECUADRO GLOBAL AP [${box.join(',')}])
 Dispositivos consignados: ${targets || 'Sonda gástrica / Drenaje pleural'}.
 Mapa vertebral previo: ${getVertebralMapSummary(body)}
@@ -1301,7 +1406,7 @@ Devuelve JSON plano (3 claves STRING):
     ai,
     phaseNumber: 5,
     models: VISUAL_MICRO_MODELS,
-    parts: [buildSingleImagePart(asset), { text: prompt }],
+    parts: [buildSingleImagePart(resolved.base64Data, resolved.mimeType), { text: prompt }],
     systemInstruction: SYS_PHASE5_TUBES_DRAIN,
     responseSchema: PHASE5_TUBES_DRAIN_SCHEMA,
   });
@@ -1321,7 +1426,7 @@ Devuelve JSON plano (3 claves STRING):
         modelId,
         modelUsed,
         imagesSent: 1,
-        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(resolved.base64Data) / 1024)),
       },
     },
   };
@@ -1332,8 +1437,8 @@ async function handlePhase6(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const asset = body.imageAsset;
-  if (!isValidImageAsset(asset)) {
+  const resolved = resolvePhaseImageBase64(body, 'parenchymaOverview');
+  if (!resolved) {
     return {
       statusCode: 400,
       payload: { error: '[Fase 6 · HTTP 400] Falta la panorámica AP parenquimatosa (parenchymaOverview).' },
@@ -1349,7 +1454,8 @@ async function handlePhase6(
       ? `Contraste basal interno (solo orientación): Base DER=${basal.baseDerechaPromedio}, Base IZQ lateral=${basal.baseIzquierdaLateralPromedio}, Dif(D-I)=${basal.diferenciaDerechaMenosIzquierda ?? 0}. ${basal.interpretacionCuantitativa ?? ''}`
       : '';
 
-  const p1 = body.phaseResults?.phase1 as Record<string, unknown> | undefined;
+  const pr = getPriorFindings(body);
+  const p1 = pr.phase1 as Record<string, unknown> | undefined;
   const prompt = `MICRO-FASE 6 · ANÁLISIS TISULAR AP (CORAZÓN, PULMÓN, PLEURA, ABDOMEN Y ÓSEO)
 Región: ${body.region || 'Tórax y Abdomen'} · EG: ${ctx.edadGestacionalSemanas || 'N/I'} sem · Días vida: ${ctx.diasDeVida || 'N/I'} · Peso: ${ctx.pesoGramos || 'N/I'} g · Soporte: ${ctx.soporteRespiratorio || 'Sin apoyo'}.
 Calidad técnica (Fase 1): ${typeof p1?.calidad_tecnica === 'string' ? p1.calidad_tecnica : 'N/I'}
@@ -1365,7 +1471,7 @@ Devuelve JSON plano (5 claves STRING):
     ai,
     phaseNumber: 6,
     models: VISUAL_MICRO_MODELS,
-    parts: [buildSingleImagePart(asset), { text: prompt }],
+    parts: [buildSingleImagePart(resolved.base64Data, resolved.mimeType), { text: prompt }],
     systemInstruction: SYS_PHASE6_PARENCHYMA,
     responseSchema: PHASE6_PARENCHYMA_SCHEMA,
   });
@@ -1390,7 +1496,7 @@ Devuelve JSON plano (5 claves STRING):
         modelId,
         modelUsed,
         imagesSent: 1,
-        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(resolved.base64Data) / 1024)),
       },
     },
   };
@@ -1401,8 +1507,8 @@ async function handlePhase7(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const asset = body.imageAsset;
-  if (!isValidImageAsset(asset)) {
+  const resolved = resolvePhaseImageBase64(body, 'lateralCrop');
+  if (!resolved) {
     return {
       statusCode: 400,
       payload: { error: '[Fase 7 · HTTP 400] Falta la proyección lateral (lateralCrop).' },
@@ -1423,7 +1529,7 @@ Devuelve JSON plano (5 claves STRING):
     ai,
     phaseNumber: 7,
     models: VISUAL_MICRO_MODELS,
-    parts: [buildSingleImagePart(asset), { text: prompt }],
+    parts: [buildSingleImagePart(resolved.base64Data, resolved.mimeType), { text: prompt }],
     systemInstruction: SYS_PHASE7_LATERAL,
     responseSchema: PHASE7_LATERAL_SCHEMA,
   });
@@ -1448,7 +1554,7 @@ Devuelve JSON plano (5 claves STRING):
         modelId,
         modelUsed,
         imagesSent: 1,
-        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(resolved.base64Data) / 1024)),
       },
     },
   };
@@ -1459,7 +1565,7 @@ async function handlePhase8(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const pr = body.phaseResults ?? {};
+  const pr = getPriorFindings(body);
   const p1 = pr.phase1 as Record<string, unknown> | undefined;
   const p2 = pr.phase2 as Record<string, unknown> | undefined;
   const p3 = pr.phase3 as Record<string, unknown> | undefined;

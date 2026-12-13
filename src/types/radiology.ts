@@ -340,18 +340,23 @@ export interface PhasedImageAsset {
 
 export type MicroPhaseNumber = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
+export type MicroPhaseKey =
+  | 'calib'
+  | 'airway'
+  | 'clavicle_vcs'
+  | 'lumbar_umbilical'
+  | 'tubes_drains'
+  | 'parenchyma'
+  | 'lateral'
+  | 'synthesis';
+
 export interface MicroPhaseImageAsset {
-  id: string;
-  phase: 1 | 2 | 3 | 4 | 5 | 6 | 7;
-  label: string;
-  projection: 'AP' | 'Lateral';
-  modality: string;
   base64Data: string;
-  mimeType: string;
+  mimeType: 'image/jpeg';
   width: number;
   height: number;
-  /** Global [ymin, xmin, ymax, xmax] normalized 0..1000 on the original projection */
-  cropBox: [number, number, number, number];
+  /** Optional global [ymin, xmin, ymax, xmax] normalized 0..1000 on the original projection */
+  cropBox?: [number, number, number, number];
 }
 
 export interface MicroPhaseAssets {

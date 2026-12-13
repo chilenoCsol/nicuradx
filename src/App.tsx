@@ -28,6 +28,7 @@ import {
   type AnyRadiologyReport,
   type ClinicalContext,
   type MicroPhaseImageAsset,
+  type MicroPhaseKey,
   type MicroPhaseNumber,
   type RadiographImage,
   type SavedStudyRecord,
@@ -57,6 +58,7 @@ const RETRY_CONSOLE_LEGEND = 'Reequilibrando ventana de muestreo radiográfico..
 
 interface ActiveMicroPhaseTask {
   phase: MicroPhaseNumber;
+  phaseKey: MicroPhaseKey;
   title: string;
   detail: string;
   imageAsset?: MicroPhaseImageAsset;
@@ -382,6 +384,7 @@ export function App() {
         const activeQueue: ActiveMicroPhaseTask[] = [
           {
             phase: 1,
+            phaseKey: 'calib',
             title: 'Calibración vertebral',
             detail: 'Calidad técnica, arcos costales y mapa vertebral C7–L5',
             imageAsset: assets.overviewCalib,
@@ -391,6 +394,7 @@ export function App() {
         if (assets.airwayCrop) {
           activeQueue.push({
             phase: 2,
+            phaseKey: 'airway',
             title: 'Vía aérea y clavículas',
             detail: 'Relación de TET frente a clavículas mediales (T1) y carina (T4)',
             imageAsset: assets.airwayCrop,
@@ -399,6 +403,7 @@ export function App() {
         if (assets.clavicleVcsCrop) {
           activeQueue.push({
             phase: 3,
+            phaseKey: 'clavicle_vcs',
             title: 'Rastreo vascular clavicular y VCS',
             detail: 'Realce óseo y tubular sobre clavículas, subclavias y vena cava superior',
             imageAsset: assets.clavicleVcsCrop,
@@ -407,6 +412,7 @@ export function App() {
         if (assets.lumbarUmbilicalCrop) {
           activeQueue.push({
             phase: 4,
+            phaseKey: 'lumbar_umbilical',
             title: 'Rastreo umbilical y eje lumbar',
             detail: 'Continuidad de CVU, CAU, PRISMA o PICC inferior en T8–L5',
             imageAsset: assets.lumbarUmbilicalCrop,
@@ -415,6 +421,7 @@ export function App() {
         if (assets.tubesDrainCrop) {
           activeQueue.push({
             phase: 5,
+            phaseKey: 'tubes_drains',
             title: 'Sondas y drenajes',
             detail: 'Trayecto esofágico, cámara gástrica y drenajes torácicos',
             imageAsset: assets.tubesDrainCrop,
@@ -423,6 +430,7 @@ export function App() {
 
         activeQueue.push({
           phase: 6,
+          phaseKey: 'parenchyma',
           title: 'Análisis tisular',
           detail: 'Cardiomediastino, parénquima lóbulo por lóbulo, pleura, abdomen y marco óseo',
           imageAsset: assets.parenchymaOverview,
@@ -431,6 +439,7 @@ export function App() {
         if (assets.lateralCrop) {
           activeQueue.push({
             phase: 7,
+            phaseKey: 'lateral',
             title: 'Proyección lateral',
             detail: 'Signo de la Columna, espacio retroesternal y profundidad anteroposterior',
             imageAsset: assets.lateralCrop,
@@ -439,6 +448,7 @@ export function App() {
 
         activeQueue.push({
           phase: 8,
+          phaseKey: 'synthesis',
           title: 'Integración vectorial',
           detail: 'Correlación clínica, reconciliación de dispositivos y dictamen formal',
         });
@@ -474,22 +484,26 @@ export function App() {
           setActiveStepIndex(idx);
           setConsoleSteps(buildConsoleState(idx));
 
+          const basePayload: Record<string, unknown> = {
+            phase: task.phase,
+            phaseKey: task.phaseKey,
+            imageBase64: task.phase === 8 ? null : task.imageAsset?.base64Data ?? null,
+            ...(task.phase === 1 ? { overviewCalib: assets.overviewCalib.base64Data } : {}),
+            mimeType: 'image/jpeg',
+            ...(task.imageAsset?.cropBox ? { cropBox: task.imageAsset.cropBox } : {}),
+            ...(task.phase === 6 ? { metricasBasales: assets.metricasBasales } : {}),
+            hasLateral: assets.hasLateral,
+            originalProjectionCount: targetImages.length,
+            region: primaryAp.region,
+            context: enrichedContext,
+            priorFindings: accumulatedResults,
+          };
+
           if (task.phase === 8) {
             const phase8Payload = await runPhaseWithRetry<{
               report?: AnyRadiologyReport;
               meta?: AnalysisResponseMeta;
-            }>(
-              {
-                phase: 8,
-                phaseResults: accumulatedResults,
-                hasLateral: assets.hasLateral,
-                originalProjectionCount: targetImages.length,
-                region: primaryAp.region,
-                context: enrichedContext,
-              },
-              2,
-              runId
-            );
+            }>(basePayload, 2, runId);
 
             if (!phase8Payload.report) {
               throw new Error('[Fase 8] El servidor devolvió un dictamen vacío o incompleto.');
@@ -500,19 +514,7 @@ export function App() {
             const payload = await runPhaseWithRetry<{
               phaseResult?: Record<string, unknown>;
               meta?: AnalysisResponseMeta;
-            }>(
-              {
-                phase: task.phase,
-                imageAsset: task.imageAsset,
-                ...(task.phase === 6 ? { metricasBasales: assets.metricasBasales } : {}),
-                phaseResults: accumulatedResults,
-                hasLateral: assets.hasLateral,
-                region: primaryAp.region,
-                context: enrichedContext,
-              },
-              2,
-              runId
-            );
+            }>(basePayload, 2, runId);
 
             if (!payload.phaseResult) {
               throw new Error(
