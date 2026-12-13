@@ -13,9 +13,26 @@ const FALLBACK_MODEL_DISPLAY_NAME = 'Gemini 2.5 Flash (Respaldo gratuito)';
 const LITE_FALLBACK_MODEL_ID = 'gemini-2.5-flash-lite';
 const LITE_FALLBACK_MODEL_DISPLAY_NAME = 'Gemini 2.5 Flash Lite (Respaldo gratuito)';
 
-// Brief retries tailored to Netlify Functions execution budget while keeping 429/503 resilience
-const PRIMARY_RETRY_DELAYS_MS = [1500, 3000];
-const FALLBACK_RETRY_DELAY_MS = 1500;
+// Stateless free-tier cascade order: on 429/503 wait 2.5 s and move immediately to next model
+const FREE_MODEL_CASCADE = [
+  {
+    id: FREE_MODEL_ID,
+    displayName: FREE_MODEL_DISPLAY_NAME,
+    supportsV3Controls: true,
+  },
+  {
+    id: FALLBACK_MODEL_ID,
+    displayName: FALLBACK_MODEL_DISPLAY_NAME,
+    supportsV3Controls: false,
+  },
+  {
+    id: LITE_FALLBACK_MODEL_ID,
+    displayName: LITE_FALLBACK_MODEL_DISPLAY_NAME,
+    supportsV3Controls: false,
+  },
+] as const;
+
+const CASCADE_FAILOVER_DELAY_MS = 2500;
 
 const JSON_HEADERS = {
   'Content-Type': 'application/json',
@@ -959,127 +976,65 @@ async function generatePhaseWithFreeCascade(params: {
   modelUsed: string;
 }> {
   const { ai, phaseLabel, parts, systemInstruction, responseSchema, thinkingLevel } = params;
+  const fallbackParts = stripPartMediaResolution(parts);
   let lastError: unknown = null;
 
-  // Stage 1: Primary free model — gemini-4-hydrogen (brief retry on 503; immediate cascade on 429)
-  for (let attempt = 1; attempt <= PRIMARY_RETRY_DELAYS_MS.length; attempt++) {
+  for (let idx = 0; idx < FREE_MODEL_CASCADE.length; idx++) {
+    const candidate = FREE_MODEL_CASCADE[idx];
+    const hasNextCandidate = idx < FREE_MODEL_CASCADE.length - 1;
+
     try {
       const response = await ai.models.generateContent({
-        model: FREE_MODEL_ID,
-        contents: { parts },
+        model: candidate.id,
+        contents: { parts: candidate.supportsV3Controls ? parts : fallbackParts },
         config: {
           seed: 42,
           systemInstruction,
           responseMimeType: 'application/json',
           responseSchema,
-          thinkingConfig: {
-            thinkingLevel: thinkingLevel ?? ThinkingLevel.LOW,
-          },
+          ...(candidate.supportsV3Controls
+            ? {
+                thinkingConfig: {
+                  thinkingLevel: thinkingLevel ?? ThinkingLevel.LOW,
+                },
+              }
+            : {}),
         },
       });
+
       const parsed = parseJsonModelOutput(response.text);
       if (!parsed) {
-        throw new Error('Respuesta JSON vacía o incompleta del modelo principal.');
+        throw new Error(`Respuesta JSON vacía o incompleta del modelo ${candidate.id}.`);
       }
+
       return {
         parsed,
-        modelId: FREE_MODEL_ID,
-        modelUsed: FREE_MODEL_DISPLAY_NAME,
+        modelId: candidate.id,
+        modelUsed: candidate.displayName,
       };
     } catch (err: unknown) {
       lastError = err;
-      if (isRateLimitError(err)) {
-        console.warn(
-          `[${phaseLabel}] ${FREE_MODEL_ID} alcanzó límite 429. Escalando inmediatamente a ${FALLBACK_MODEL_ID}.`
-        );
-        break;
-      }
-      if (!isRetryableOverloadError(err)) {
+      const retryable = isRateLimitError(err) || isRetryableOverloadError(err);
+      if (!retryable || !hasNextCandidate) {
+        if (!hasNextCandidate) {
+          console.warn(
+            `[${phaseLabel}] Último modelo gratuito (${candidate.id}) falló:`,
+            extractErrorInfo(err).message
+          );
+        }
         throw err;
       }
-      const waitMs = PRIMARY_RETRY_DELAYS_MS[attempt - 1];
+
       const info = extractErrorInfo(err);
+      const nextModel = FREE_MODEL_CASCADE[idx + 1];
       console.warn(
-        `[${phaseLabel}] Intento ${attempt}/${PRIMARY_RETRY_DELAYS_MS.length} en ${FREE_MODEL_ID} falló (${info.status ?? info.apiStatus ?? '503'}). Esperando ${waitMs} ms...`
+        `[${phaseLabel}] ${candidate.id} devolvió ${info.status ?? info.apiStatus ?? '429/503'}. Esperando ${CASCADE_FAILOVER_DELAY_MS} ms para probar ${nextModel.id}...`
       );
-      await sleep(waitMs);
+      await sleep(CASCADE_FAILOVER_DELAY_MS);
     }
   }
 
-  // Strip per-part mediaResolution & omit thinkingConfig for Gemini 2.5 free fallbacks
-  const fallbackParts = stripPartMediaResolution(parts);
-
-  // Stage 2: Free fallback #1 — gemini-2.5-flash (1 brief retry on 503; immediate cascade on 429)
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const response = await ai.models.generateContent({
-        model: FALLBACK_MODEL_ID,
-        contents: { parts: fallbackParts },
-        config: {
-          seed: 42,
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
-      const parsed = parseJsonModelOutput(response.text);
-      if (!parsed) {
-        throw new Error('Respuesta JSON vacía o incompleta del respaldo 2.5-flash.');
-      }
-      return {
-        parsed,
-        modelId: FALLBACK_MODEL_ID,
-        modelUsed: FALLBACK_MODEL_DISPLAY_NAME,
-      };
-    } catch (err: unknown) {
-      lastError = err;
-      if (isRateLimitError(err)) {
-        console.warn(
-          `[${phaseLabel}] ${FALLBACK_MODEL_ID} alcanzó límite 429. Escalando a ${LITE_FALLBACK_MODEL_ID}.`
-        );
-        break;
-      }
-      if (!isRetryableOverloadError(err)) {
-        throw err;
-      }
-      if (attempt < 2) {
-        console.warn(
-          `[${phaseLabel}] ${FALLBACK_MODEL_ID} devolvió 503. Reintento breve en ${FALLBACK_RETRY_DELAY_MS} ms...`
-        );
-        await sleep(FALLBACK_RETRY_DELAY_MS);
-      }
-    }
-  }
-
-  // Stage 3: Free fallback #2 — gemini-2.5-flash-lite
-  console.warn(`[${phaseLabel}] Escalando a respaldo liviano ${LITE_FALLBACK_MODEL_ID}.`);
-  try {
-    const liteResponse = await ai.models.generateContent({
-      model: LITE_FALLBACK_MODEL_ID,
-      contents: { parts: fallbackParts },
-      config: {
-        seed: 42,
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema,
-      },
-    });
-    const parsed = parseJsonModelOutput(liteResponse.text);
-    if (!parsed) {
-      throw new Error('Respuesta JSON vacía o incompleta del respaldo 2.5-flash-lite.');
-    }
-    return {
-      parsed,
-      modelId: LITE_FALLBACK_MODEL_ID,
-      modelUsed: LITE_FALLBACK_MODEL_DISPLAY_NAME,
-    };
-  } catch (liteErr: unknown) {
-    console.warn(
-      `[${phaseLabel}] Respaldo ${LITE_FALLBACK_MODEL_ID} falló:`,
-      extractErrorInfo(liteErr).message
-    );
-    throw liteErr ?? lastError;
-  }
+  throw lastError ?? new Error('No se pudo completar la fase con los modelos gratuitos disponibles.');
 }
 
 function isValidImageAsset(asset?: PhasedImageAssetInput): asset is PhasedImageAssetInput {

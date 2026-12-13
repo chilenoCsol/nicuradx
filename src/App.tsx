@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -45,6 +45,35 @@ const INITIAL_CONTEXT: ClinicalContext = {
 };
 
 const HISTORY_STORAGE_KEY = 'nicu_radx_history_v1';
+
+// Strategic anti-saturation cooldowns between independent phase calls (~65–75 s total)
+const PHASE1_COOLDOWN_MS = 17_000;
+const PHASE2_COOLDOWN_MS = 17_000;
+const PHASE3_COOLDOWN_MS = 16_000;
+
+// Isolated per-phase automatic retry waits on transient HTTP 429/502/503/504
+const PHASE_RETRY_DELAYS_MS = [14_000, 22_000] as const;
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const RETRY_CONSOLE_LEGEND = 'Reequilibrando ventana de muestreo radiográfico...';
+
+class PhaseHttpError extends Error {
+  status: number;
+  retryable: boolean;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'PhaseHttpError';
+    this.status = status;
+    this.retryable = RETRYABLE_HTTP_STATUSES.has(status);
+  }
+}
+
+class CancelledAnalysisError extends Error {
+  constructor() {
+    super('ANALYSIS_CANCELLED');
+    this.name = 'CancelledAnalysisError';
+  }
+}
 
 async function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -102,7 +131,9 @@ export function App() {
     3: 'pending',
     4: 'pending',
   });
+  const [statusOverrideLegend, setStatusOverrideLegend] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const analysisRunIdRef = useRef(0);
 
   // Vertebral calibration estimator state inside Protocolo
   const [calcWeight, setCalcWeight] = useState('1250');
@@ -121,6 +152,12 @@ export function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
+
+  useEffect(() => {
+    return () => {
+      analysisRunIdRef.current += 1;
+    };
+  }, []);
 
   const persistHistory = useCallback((next: SavedStudyRecord[]) => {
     setHistory(next);
@@ -181,6 +218,9 @@ export function App() {
   );
 
   const handleResetStudy = useCallback(() => {
+    analysisRunIdRef.current += 1;
+    setIsAnalyzing(false);
+    setStatusOverrideLegend(null);
     setImages([]);
     setActiveImageId(null);
     setContext(INITIAL_CONTEXT);
@@ -189,6 +229,13 @@ export function App() {
     setReportTimestamp('');
     setErrorMsg(null);
     setActiveTab('estudio');
+  }, []);
+
+  const sleepCancellable = useCallback(async (ms: number, runId: number): Promise<void> => {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, ms));
+    if (analysisRunIdRef.current !== runId) {
+      throw new CancelledAnalysisError();
+    }
   }, []);
 
   const postPhaseRequest = useCallback(
@@ -206,22 +253,26 @@ export function App() {
       } catch {
         if (!response.ok) {
           if (response.status === 503 || response.status === 502 || response.status === 504) {
-            throw new Error(
-              'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
+            throw new PhaseHttpError(
+              'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.',
+              response.status
             );
           }
           if (response.status === 429) {
-            throw new Error(
-              'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.'
+            throw new PhaseHttpError(
+              'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.',
+              response.status
             );
           }
           if (response.status === 413) {
-            throw new Error(
-              'Las imágenes enviadas superan el tamaño máximo permitido. Intenta cargar una captura más liviana.'
+            throw new PhaseHttpError(
+              'Las imágenes enviadas superan el tamaño máximo permitido. Intenta cargar una captura más liviana.',
+              response.status
             );
           }
-          throw new Error(
-            'El servidor de análisis presentó un inconveniente temporal. Por favor, presiona Reintentar en unos segundos.'
+          throw new PhaseHttpError(
+            'El servidor de análisis presentó un inconveniente temporal. Por favor, presiona Reintentar en unos segundos.',
+            response.status
           );
         }
         throw new Error(
@@ -231,21 +282,29 @@ export function App() {
 
       if (!response.ok) {
         const apiErr = typeof payload.error === 'string' ? payload.error : '';
-        if (apiErr && !/\[Google API|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL/i.test(apiErr)) {
-          throw new Error(apiErr);
+        if (
+          apiErr &&
+          !/\[Google API|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL|\b429\b|\b502\b|\b503\b|\b504\b/i.test(
+            apiErr
+          )
+        ) {
+          throw new PhaseHttpError(apiErr, response.status);
         }
         if (response.status === 503 || response.status === 502 || response.status === 504) {
-          throw new Error(
-            'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
+          throw new PhaseHttpError(
+            'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.',
+            response.status
           );
         }
         if (response.status === 429) {
-          throw new Error(
-            'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.'
+          throw new PhaseHttpError(
+            'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.',
+            response.status
           );
         }
-        throw new Error(
-          'No se pudo completar el análisis radiológico en este momento. Por favor, presiona Reintentar en unos segundos.'
+        throw new PhaseHttpError(
+          'No se pudo completar el análisis radiológico en este momento. Por favor, presiona Reintentar en unos segundos.',
+          response.status
         );
       }
 
@@ -254,11 +313,64 @@ export function App() {
     []
   );
 
+  const runPhaseWithRetry = useCallback(
+    async <T extends Record<string, unknown>>(
+      payload: Record<string, unknown>,
+      maxRetries = 2,
+      runId?: number
+    ): Promise<T> => {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (runId !== undefined && analysisRunIdRef.current !== runId) {
+          throw new CancelledAnalysisError();
+        }
+
+        try {
+          const result = await postPhaseRequest<T>(payload);
+          if (runId !== undefined && analysisRunIdRef.current !== runId) {
+            throw new CancelledAnalysisError();
+          }
+          setStatusOverrideLegend(null);
+          return result;
+        } catch (err: unknown) {
+          if (err instanceof CancelledAnalysisError) {
+            throw err;
+          }
+
+          const isRetryable = err instanceof PhaseHttpError && err.retryable;
+          if (!isRetryable || attempt >= maxRetries) {
+            setStatusOverrideLegend(null);
+            throw err;
+          }
+
+          const waitMs =
+            PHASE_RETRY_DELAYS_MS[attempt] ??
+            PHASE_RETRY_DELAYS_MS[PHASE_RETRY_DELAYS_MS.length - 1];
+          setStatusOverrideLegend(RETRY_CONSOLE_LEGEND);
+
+          if (runId !== undefined) {
+            await sleepCancellable(waitMs, runId);
+          } else {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, waitMs));
+          }
+        }
+      }
+
+      throw new Error(
+        'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
+      );
+    },
+    [postPhaseRequest, sleepCancellable]
+  );
+
   const runAnalysis = useCallback(
     async (targetImages: RadiographImage[], targetContext: ClinicalContext) => {
       if (targetImages.length === 0) return;
+      const runId = analysisRunIdRef.current + 1;
+      analysisRunIdRef.current = runId;
+
       setIsAnalyzing(true);
       setErrorMsg(null);
+      setStatusOverrideLegend(null);
       setReport(null);
       setReportMeta(null);
       setReportTimestamp('');
@@ -298,23 +410,30 @@ export function App() {
         };
 
         // FASE 1: Calibración Vertebral T1–L5, Calidad Técnica y Vía Aérea / TET
-        const phase1Payload = await postPhaseRequest<{
+        const phase1Payload = await runPhaseWithRetry<{
           phase1Result?: Record<string, unknown>;
           meta?: AnalysisResponseMeta;
-        }>({
-          phase: 1,
-          apClaheOverview: assets.phase1.apClaheOverview,
-          ...(assets.phase1.airwayZoomNeg ? { airwayZoomNeg: assets.phase1.airwayZoomNeg } : {}),
-          hasLateral: assets.hasLateral,
-          region: primaryAp.region,
-          context: enrichedContext,
-        });
+        }>(
+          {
+            phase: 1,
+            apClaheOverview: assets.phase1.apClaheOverview,
+            ...(assets.phase1.airwayZoomNeg ? { airwayZoomNeg: assets.phase1.airwayZoomNeg } : {}),
+            hasLateral: assets.hasLateral,
+            region: primaryAp.region,
+            context: enrichedContext,
+          },
+          2,
+          runId
+        );
 
         if (!phase1Payload.phase1Result) {
           throw new Error(
             'La Fase 1 devolvió un resultado incompleto. Por favor, presiona Reintentar en unos segundos.'
           );
         }
+
+        // Pausa obligatoria anti-saturación tras Fase 1 (17 s) mientras la barra fluye hacia 26%
+        await sleepCancellable(PHASE1_COOLDOWN_MS, runId);
 
         // FASE 2: Dispositivos Vasculares y Sondas (solo si hay dispositivos consignados; si no, omite llamada de red)
         let phase2Result: Record<string, unknown> | null = null;
@@ -327,22 +446,29 @@ export function App() {
             4: 'pending',
           });
 
-          const phase2Payload = await postPhaseRequest<{
+          const phase2Payload = await runPhaseWithRetry<{
             phase2Result?: Record<string, unknown>;
             meta?: AnalysisResponseMeta;
-          }>({
-            phase: 2,
-            ...(assets.phase2.vascularZoomClahe
-              ? { vascularZoomClahe: assets.phase2.vascularZoomClahe }
-              : {}),
-            ...(assets.phase2.gastricZoomClahe
-              ? { gastricZoomClahe: assets.phase2.gastricZoomClahe }
-              : {}),
-            phase1Result: phase1Payload.phase1Result,
-            context: enrichedContext,
-          });
+          }>(
+            {
+              phase: 2,
+              ...(assets.phase2.vascularZoomClahe
+                ? { vascularZoomClahe: assets.phase2.vascularZoomClahe }
+                : {}),
+              ...(assets.phase2.gastricZoomClahe
+                ? { gastricZoomClahe: assets.phase2.gastricZoomClahe }
+                : {}),
+              phase1Result: phase1Payload.phase1Result,
+              context: enrichedContext,
+            },
+            2,
+            runId
+          );
 
           phase2Result = phase2Payload.phase2Result ?? null;
+
+          // Pausa obligatoria anti-saturación tras Fase 2 (17 s) mientras la barra fluye hacia 54%
+          await sleepCancellable(PHASE2_COOLDOWN_MS, runId);
         }
 
         // FASE 3: Análisis Tisular Torácico, Abdominal y Marco Óseo
@@ -354,28 +480,35 @@ export function App() {
           4: 'pending',
         });
 
-        const phase3Payload = await postPhaseRequest<{
+        const phase3Payload = await runPhaseWithRetry<{
           phase3Result?: Record<string, unknown>;
           meta?: AnalysisResponseMeta;
-        }>({
-          phase: 3,
-          apParenchymaOverview: assets.phase3.apParenchymaOverview,
-          basalZoomParenchyma: assets.phase3.basalZoomParenchyma,
-          ...(assets.phase3.lateralOverview
-            ? { lateralOverview: assets.phase3.lateralOverview }
-            : {}),
-          metricasBasales: assets.phase3.metricasBasales,
-          phase1Result: phase1Payload.phase1Result,
-          hasLateral: assets.hasLateral,
-          region: primaryAp.region,
-          context: enrichedContext,
-        });
+        }>(
+          {
+            phase: 3,
+            apParenchymaOverview: assets.phase3.apParenchymaOverview,
+            basalZoomParenchyma: assets.phase3.basalZoomParenchyma,
+            ...(assets.phase3.lateralOverview
+              ? { lateralOverview: assets.phase3.lateralOverview }
+              : {}),
+            metricasBasales: assets.phase3.metricasBasales,
+            phase1Result: phase1Payload.phase1Result,
+            hasLateral: assets.hasLateral,
+            region: primaryAp.region,
+            context: enrichedContext,
+          },
+          2,
+          runId
+        );
 
         if (!phase3Payload.phase3Result) {
           throw new Error(
             'La Fase 3 devolvió un resultado incompleto. Por favor, presiona Reintentar en unos segundos.'
           );
         }
+
+        // Pausa obligatoria anti-saturación tras Fase 3 (16 s) antes de enviar Fase 4 (solo texto)
+        await sleepCancellable(PHASE3_COOLDOWN_MS, runId);
 
         // FASE 4: Integración Clínica y Dictamen Radiológico Formal (sin imágenes)
         setCurrentPhase(4);
@@ -386,19 +519,23 @@ export function App() {
           4: 'active',
         });
 
-        const phase4Payload = await postPhaseRequest<{
+        const phase4Payload = await runPhaseWithRetry<{
           report?: AnyRadiologyReport;
           meta?: AnalysisResponseMeta;
-        }>({
-          phase: 4,
-          phase1Result: phase1Payload.phase1Result,
-          phase2Result,
-          phase3Result: phase3Payload.phase3Result,
-          hasLateral: assets.hasLateral,
-          originalProjectionCount: targetImages.length,
-          region: primaryAp.region,
-          context: enrichedContext,
-        });
+        }>(
+          {
+            phase: 4,
+            phase1Result: phase1Payload.phase1Result,
+            phase2Result,
+            phase3Result: phase3Payload.phase3Result,
+            hasLateral: assets.hasLateral,
+            originalProjectionCount: targetImages.length,
+            region: primaryAp.region,
+            context: enrichedContext,
+          },
+          2,
+          runId
+        );
 
         if (!phase4Payload.report) {
           throw new Error(
@@ -413,6 +550,9 @@ export function App() {
           4: 'completed',
         });
 
+        // Brief visual confirmation at 100% before displaying the rendered report
+        await sleepCancellable(320, runId);
+
         const nowLabel = new Date().toLocaleString('es-CL', {
           day: '2-digit',
           month: '2-digit',
@@ -426,6 +566,8 @@ export function App() {
         setReportTimestamp(nowLabel);
 
         const thumb = await createThumbnail(targetImages[0].dataUrl);
+        if (analysisRunIdRef.current !== runId) return;
+
         const studyLabel = `${targetImages[0].region} (${targetImages
           .map((i) => i.projection)
           .join(' + ')}) · ${targetContext.soporteRespiratorio}`;
@@ -443,11 +585,14 @@ export function App() {
 
         persistHistory([record, ...history]);
       } catch (err: unknown) {
+        if (err instanceof CancelledAnalysisError || analysisRunIdRef.current !== runId) {
+          return;
+        }
         setReport(null);
         setReportMeta(null);
         const rawErr = (err as Error)?.message || '';
         const looksTechnicalOrEnglish =
-          /failed to fetch|networkerror|load failed|abort|timeout|503|unavailable|google api|unexpected token|json/i.test(
+          /failed to fetch|networkerror|load failed|abort|timeout|\b429\b|\b502\b|\b503\b|\b504\b|unavailable|resource_exhausted|google api|unexpected token|json/i.test(
             rawErr
           );
         if (!rawErr) {
@@ -466,10 +611,13 @@ export function App() {
           setErrorMsg(rawErr);
         }
       } finally {
-        setIsAnalyzing(false);
+        if (analysisRunIdRef.current === runId) {
+          setStatusOverrideLegend(null);
+          setIsAnalyzing(false);
+        }
       }
     },
-    [history, persistHistory, postPhaseRequest]
+    [history, persistHistory, runPhaseWithRetry, sleepCancellable]
   );
 
   const handleOpenHistoryStudy = (item: SavedStudyRecord) => {
@@ -684,6 +832,7 @@ export function App() {
                   currentPhase={currentPhase}
                   phaseStatuses={phaseStatuses}
                   hasPhase2Devices={hasPhase2Devices}
+                  statusOverrideLegend={statusOverrideLegend}
                 />
               ) : report ? (
                 <SystematicReportView

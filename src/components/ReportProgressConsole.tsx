@@ -8,6 +8,7 @@ export interface ReportProgressConsoleProps {
   currentPhase: AnalysisPhaseNumber;
   phaseStatuses: Record<AnalysisPhaseNumber, PhaseStepStatus>;
   hasPhase2Devices: boolean;
+  statusOverrideLegend?: string | null;
 }
 
 interface PhaseDescriptor {
@@ -24,33 +25,33 @@ const PHASE_DESCRIPTORS: PhaseDescriptor[] = [
   {
     phase: 1,
     title: 'Calibración Vertebral y Vía Aérea',
-    rangeLabel: '0–28%',
+    rangeLabel: '0–26%',
     rangeStart: 0,
-    rangeEnd: 28,
+    rangeEnd: 26,
     detail: 'Calidad técnica, ejes vertebrales T1–L5, carina y relación de TET',
   },
   {
     phase: 2,
     title: 'Dispositivos Vasculares y Sondas',
-    rangeLabel: '28–58%',
-    rangeStart: 28,
-    rangeEnd: 58,
+    rangeLabel: '26–54%',
+    rangeStart: 26,
+    rangeEnd: 54,
     detail: 'Rastreo 3× de catéteres centrales/lumbares y verificación de sondas',
     skippedDetail: 'Omitida automáticamente · sin dispositivos vasculares ni sondas consignados',
   },
   {
     phase: 3,
     title: 'Análisis Tisular Torácico, Abdominal y Óseo',
-    rangeLabel: '58–84%',
-    rangeStart: 58,
-    rangeEnd: 84,
+    rangeLabel: '54–82%',
+    rangeStart: 54,
+    rangeEnd: 82,
     detail: 'Cardiomediastino, parénquima lóbulo por lóbulo, pleura, abdomen y marco óseo',
   },
   {
     phase: 4,
     title: 'Integración Clínica y Dictamen Formal',
-    rangeLabel: '84–100%',
-    rangeStart: 84,
+    rangeLabel: '82–100%',
+    rangeStart: 82,
     rangeEnd: 100,
     detail: 'Correlación con peso, EG, soporte ventilatorio y síntesis para ficha clínica',
   },
@@ -58,55 +59,66 @@ const PHASE_DESCRIPTORS: PhaseDescriptor[] = [
 
 const PHASE_LEGENDS: Record<AnalysisPhaseNumber, string[]> = {
   1: [
-    'Normalizando histograma y calibrando ejes vertebrales T1–L5...',
-    'Aplicando inversión tonal 3× en vía aérea y carina...',
-    'Verificando rotación clavicular, inspiración y arcos costales posteriores...',
+    'Normalizando histograma y filtrando patrón moiré...',
+    'Calibrando ejes vertebrales T1–L5 y arcos costales...',
+    'Aplicando inversión tonal 3× en columna aérea y carina...',
+    'Consolidando coordenadas anatómicas de vía aérea...',
   ],
   2: [
-    'Aplicando aumento 3× CLAHE sobre eje vascular central y lumbar...',
-    'Rastreando filamentos radiopacos de bajo calibre y trayectos invasivos...',
-    'Correlacionando puntas de catéteres y sondas con referencias vertebrales...',
+    'Aplicando aumento 3× CLAHE sobre eje vascular central...',
+    'Rastreando filamentos radiopacos de bajo calibre (1–2 Fr)...',
+    'Verificando unión cavoatrial y referencias lumbares...',
+    'Validando márgenes de seguridad de dispositivos...',
   ],
   3: [
     'Realizando análisis de tejidos en ventana parenquimatosa...',
-    'Evaluando gradientes de densidad basal, espacio pleural y marco óseo...',
-    'Contrastando silueta cardiomediastínica, bases pulmonares y abdomen...',
+    'Evaluando gradientes de radiodensidad basal y retrocardíaca...',
+    'Inspeccionando silueta cardiomediastínica y espacio pleural...',
+    'Auditando compartimento abdominal y marco óseo...',
   ],
   4: [
-    'Preparando integración vectorial y correlación clínica...',
-    'Estructurando dictamen radiológico neonatal formal...',
-    'Consolidando alertas críticas de seguridad y síntesis para ficha clínica...',
+    'Preparando integración vectorial de hallazgos...',
+    'Correlacionando imagenología con edad gestacional y soporte...',
+    'Generando dictamen radiológico neonatal estructurado...',
   ],
 };
 
-function computeTargetBounds(
+interface PhasePacingSpec {
+  floor: number;
+  ceiling: number;
+  cruiseStepPerTick: number;
+}
+
+function getPhasePacingSpec(
   currentPhase: AnalysisPhaseNumber,
   phaseStatuses: Record<AnalysisPhaseNumber, PhaseStepStatus>
-): { floor: number; ceiling: number } {
+): PhasePacingSpec {
   if (phaseStatuses[4] === 'completed') {
-    return { floor: 100, ceiling: 100 };
+    return { floor: 100, ceiling: 100, cruiseStepPerTick: 10 };
   }
+  // Calibrated for 400 ms ticks across ~20–22 s per phase (request + anti-saturation cooldown)
   if (currentPhase === 4) {
-    return { floor: 84, ceiling: 98 };
+    return { floor: 82, ceiling: 98, cruiseStepPerTick: 1.1 };
   }
   if (currentPhase === 3) {
-    return { floor: 58, ceiling: 82 };
+    return { floor: 54, ceiling: 82, cruiseStepPerTick: 0.52 };
   }
   if (currentPhase === 2) {
-    return { floor: 28, ceiling: 56 };
+    return { floor: 26, ceiling: 54, cruiseStepPerTick: 0.5 };
   }
-  return { floor: 4, ceiling: 26 };
+  return { floor: 1, ceiling: 26, cruiseStepPerTick: 0.46 };
 }
 
 export const ReportProgressConsole: React.FC<ReportProgressConsoleProps> = ({
   currentPhase,
   phaseStatuses,
   hasPhase2Devices,
+  statusOverrideLegend,
 }) => {
-  const [displayPercent, setDisplayPercent] = useState(4);
+  const [displayPercent, setDisplayPercent] = useState(1);
   const [legendIdx, setLegendIdx] = useState(0);
 
-  // Rotate dynamic technical/clinical legend every 1.8 seconds for the active phase
+  // Rotate progressive technical/clinical legends every 2.5 seconds within the active phase
   useEffect(() => {
     setLegendIdx(0);
     const lines = PHASE_LEGENDS[currentPhase];
@@ -114,16 +126,17 @@ export const ReportProgressConsole: React.FC<ReportProgressConsoleProps> = ({
 
     const timer = window.setInterval(() => {
       setLegendIdx((prev) => (prev + 1) % lines.length);
-    }, 1800);
+    }, 2500);
 
     return () => window.clearInterval(timer);
   }, [currentPhase]);
 
-  // Smoothly advance visual progress bar synchronized with real phase bounds
+  // Continuous smooth 400 ms timer advancing inside each phase's assigned range (~65–75 s total)
   useEffect(() => {
-    const { floor, ceiling } = computeTargetBounds(currentPhase, phaseStatuses);
-
-    setDisplayPercent((prev) => (prev < floor ? floor : prev));
+    const { floor, ceiling, cruiseStepPerTick } = getPhasePacingSpec(
+      currentPhase,
+      phaseStatuses
+    );
 
     if (floor === 100 && ceiling === 100) {
       setDisplayPercent(100);
@@ -132,19 +145,31 @@ export const ReportProgressConsole: React.FC<ReportProgressConsoleProps> = ({
 
     const ticker = window.setInterval(() => {
       setDisplayPercent((prev) => {
-        const base = Math.max(prev, floor);
-        if (base >= ceiling) return ceiling;
-        const remaining = ceiling - base;
-        const step = Math.max(0.35, remaining * 0.085);
-        return Math.min(ceiling, Math.round((base + step) * 10) / 10);
+        // Fluid catch-up when advancing phases (including when Phase 2 is skipped)
+        if (prev < floor) {
+          const catchUp = Math.max(1.8, (floor - prev) * 0.35);
+          return Math.min(floor, Math.round((prev + catchUp) * 10) / 10);
+        }
+
+        if (prev >= ceiling) return ceiling;
+
+        const softLimit = ceiling - 1.2;
+        const step =
+          prev < softLimit
+            ? cruiseStepPerTick
+            : Math.max(0.06, (ceiling - prev) * 0.08);
+
+        return Math.min(ceiling, Math.round((prev + step) * 10) / 10);
       });
-    }, 160);
+    }, 400);
 
     return () => window.clearInterval(ticker);
   }, [currentPhase, phaseStatuses]);
 
   const activeLegend =
-    PHASE_LEGENDS[currentPhase]?.[legendIdx] ?? PHASE_LEGENDS[currentPhase][0];
+    statusOverrideLegend?.trim() ||
+    PHASE_LEGENDS[currentPhase]?.[legendIdx] ||
+    PHASE_LEGENDS[currentPhase][0];
   const roundedPercent = Math.min(100, Math.max(0, Math.round(displayPercent)));
 
   return (
@@ -173,7 +198,7 @@ export const ReportProgressConsole: React.FC<ReportProgressConsoleProps> = ({
       </div>
 
       <div className="p-6 sm:p-7 space-y-6">
-        {/* Fluid Progress Bar + Rotating Dynamic Legend */}
+        {/* Continuous Progress Bar + Rotating Technical Legend + Precision Note */}
         <div className="space-y-3">
           <div
             role="progressbar"
@@ -184,14 +209,14 @@ export const ReportProgressConsole: React.FC<ReportProgressConsoleProps> = ({
             className="h-2.5 w-full rounded-full bg-[#E6EFEA] dark:bg-[#1D2D27] overflow-hidden"
           >
             <div
-              className="h-full w-full rounded-full bg-[#146C53] dark:bg-[#4CC39A] origin-left transition-transform duration-300 ease-out"
-              style={{ transform: `scaleX(${Math.max(0.02, displayPercent / 100)})` }}
+              className="h-full w-full rounded-full bg-[#146C53] dark:bg-[#4CC39A] origin-left transition-transform duration-500 ease-out"
+              style={{ transform: `scaleX(${Math.max(0.015, displayPercent / 100)})` }}
             />
           </div>
 
           <div className="flex items-center justify-between gap-3 text-xs">
             <p
-              key={`${currentPhase}-${legendIdx}`}
+              key={statusOverrideLegend ? 'override' : `${currentPhase}-${legendIdx}`}
               className="text-[#233830] dark:text-[#D1E4DC] font-medium leading-relaxed transition-opacity duration-300"
             >
               {activeLegend}
@@ -200,6 +225,11 @@ export const ReportProgressConsole: React.FC<ReportProgressConsoleProps> = ({
               {PHASE_DESCRIPTORS[currentPhase - 1]?.rangeLabel}
             </span>
           </div>
+
+          <p className="text-[11px] text-[#5A6B64] dark:text-[#8CA39A] leading-relaxed">
+            Procesamiento escalonado de alta precisión en curso (~1 min) para asegurar estabilidad
+            y máxima sensibilidad diagnóstica.
+          </p>
         </div>
 
         {/* Clean 4-Stage Checklist */}
@@ -286,11 +316,6 @@ export const ReportProgressConsole: React.FC<ReportProgressConsoleProps> = ({
             );
           })}
         </ol>
-
-        <p className="text-[11px] text-[#5A6B64] dark:text-[#8CA39A] leading-relaxed">
-          Cada etapa analiza paquetes radiográficos específicos para optimizar precisión vertebral y
-          estabilidad en el nivel gratuito.
-        </p>
       </div>
     </section>
   );
