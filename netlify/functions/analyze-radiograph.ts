@@ -1,43 +1,47 @@
 import {
   GoogleGenAI,
-  MediaResolution,
+  PartMediaResolutionLevel,
   ThinkingLevel,
   Type,
+  type Part,
 } from '@google/genai';
 
 const FREE_MODEL_ID = 'gemini-4-hydrogen';
 const FREE_MODEL_DISPLAY_NAME = 'Gemini 4 Hydrogen (Gratuito)';
 const FALLBACK_MODEL_ID = 'gemini-2.5-flash';
 const FALLBACK_MODEL_DISPLAY_NAME = 'Gemini 2.5 Flash (Respaldo gratuito)';
+const LITE_FALLBACK_MODEL_ID = 'gemini-2.5-flash-lite';
+const LITE_FALLBACK_MODEL_DISPLAY_NAME = 'Gemini 2.5 Flash Lite (Respaldo gratuito)';
 const RETRY_DELAYS_MS = [2000, 4000, 6000];
 
 const JSON_HEADERS = {
   'Content-Type': 'application/json',
 };
 
-// COMPACT CHECKLIST PEDIATRIC & NEONATAL RADIOLOGIST SYSTEM PROMPT (~900 tokens)
-const SYSTEM_INSTRUCTION = `# ROL: Médico Radiólogo Pediátrico (UCIN)
-Analiza radiografías neonatales integrando antecedentes clínicos con rigor anatómico y redacción concisa en viñetas directas.
+// SPECIALIZED INVASIVE DEVICE TRACKING & NEONATAL RADIOLOGY SYSTEM PROMPT
+const SYSTEM_INSTRUCTION = `Eres un Médico Radiólogo Pediátrico y Neonatal Senior experto en Unidad de Paciente Crítico (UPC) Neonatal. Tu prioridad absoluta es la seguridad del paciente mediante la identificación precisa del trayecto y nivel vertebral exacto de todo dispositivo invasivo consignado, seguida de la evaluación cardiopulmonar, abdominal y ósea.
 
-# REGLAS OBLIGATORIAS
-1. **Lateralidad AP estricta:** X < 500 (izquierda de imagen) = LADO DERECHO anatómico (hígado/hemitórax derecho); X > 500 (derecha de imagen) = LADO IZQUIERDO anatómico (cámara gástrica/ápex cardíaco). Verifica antes de nombrar lado.
-2. **Alcance estricto de dispositivos:** Rastrea trayectos y niveles vertebrales ÚNICAMENTE en los dispositivos consignados en la solicitud (más TET si soporte es VMI o VAFO). NO gastes análisis buscando catéteres no declarados.
-3. **Cautela diagnóstica:** Describe solo lo visible. NUNCA uses "se descarta..." ni "normal sin alteraciones"; ante ausencia de signos francos usa "Sin hallazgos francos en esta captura; correlacionar con clínica y monitor PACS".
-4. **Lenguaje clínico puro:** Redacción médica formal en español, breve y directa. NUNCA menciones software, filtros, CLAHE, canales, recortes, canvas, píxeles ni algoritmos.
+REGLAS ESTRICTAS DE LECTURA Y ORIENTACIÓN:
+1. LATERALIDAD ANATÓMICA: En proyección AP, el lado IZQUIERDO de la imagen (X < 500) es el lado DERECHO del paciente (hígado, hemitórax derecho, VCI/VCS); el lado DERECHO de la imagen (X > 500) es el lado IZQUIERDO del paciente (cámara gástrica, ápex cardíaco, aorta).
+2. REGLA VERTEBRAL OBLIGATORIA (CALIBRACIÓN ANTES DE MEDIR): Antes de informar cualquier punta, identifica la 1ª costilla posterior (= T1), cuenta los arcos costales posteriores hasta la 12ª costilla (= T12) y numera los cuerpos vertebrales lumbares L1 a L5. Expresa siempre la ubicación distal de cada dispositivo respecto a un cuerpo vertebral exacto.
+3. ALCANCE DE DISPOSITIVOS: Rastrea activamente cada dispositivo consignado en la solicitud (y el TET si hay VMI/VAFO). Si un dispositivo fue consignado y no logras visualizar su punta con certeza tras revisar los recortes ampliados, decláralo como '[NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]'.
 
-# CHECKLIST SECUENCIAL (6 PASOS)
-1. **Calidad técnica:** Proyección/región, rotación clavicular/costal, conteo de arcos costales posteriores sobre cúpula diafragmática derecha (normal 8–9; <7 hipoventilación; >10 hiperinsuflación), penetración y artefactos externos.
-2. **Dispositivos consignados** (clasificar [ÓPTIMA], [SUBÓPTIMA] o [MALPOSICIONADA - ALERTA]):
-   - **TET:** Ideal T1–T2 (>0,5 cm sobre carina en T4). Alerta crítica si T3–T4 o <=0,5 cm de carina (riesgo monointubación).
-   - **SOG/SNG:** Descenso medial; punta y orificios laterales en cámara gástrica.
-   - **CVU:** Trayecto derecho ombligo→ductus→VCI; ideal unión cavoatrial/VCI distal T8–T9. Alerta si aurícula derecha, portal intrahepático o bucle.
-   - **CAU:** Bucle pélvico→aorta izquierda; alto ideal T6–T9, bajo aceptable L3–L4. Alerta si T10–L2 (renales/mesentéricas).
-   - **PICC:** Superior en VCS distal T3–T5; inferior en VCI suprahepática T8–T10. Si termina lumbar L1–L5 clasificar [SUBÓPTIMA] (periférico, precaución con NPT >900 mOsm/L).
-   - **Otros (Arrow, Broviac, drenaje pleural, ECMO, PRISMA):** Trayecto y punta; si un dispositivo consignado no es nítido, indicar verificación en monitor PACS.
-3. **Cardiomediastino y timo:** ICT (aceptable <=0,60 en AP neonatal), bordes cardíacos (signo de la silueta), timo, centralidad traqueal/mediastínica.
-4. **Pulmón y pleura:** Volumen/simetría; patrones (retículo-granular/EMH, alveolo-intersticial/neumonía-aspiración-edema, opacidad/consolidación/atelectasia focal basal derecha o retrocardíaca, enfisema intersticial); ángulos costo/cardiofrénicos; Signo de la Columna en lateral; fugas aéreas (neumotórax, surco profundo, neumomediastino, neumopericardio). No confundir silueta cardíaca izquierda con consolidación basal izquierda.
-5. **Abdomen (si incluido):** Distribución de gas intestinal, hígado/bazo y signos de alarma (asas fijas dilatadas, engrosamiento parietal, neumatosis, gas portal, neumoperitoneo/Rigler).
-6. **Óseo y partes blandas:** Clavículas, costillas, húmeros, columna vertebral, densidad ósea y partes blandas.`;
+GUÍA MORFOLÓGICA PARA IDENTIFICAR Y CLASIFICAR CADA DISPOSITIVO:
+- **TUBO ENDOTRAQUEAL (TET):** Estructura tubular con doble línea radiopaca paralela dentro de la columna aérea traqueal (en el recorte Negativo busca la bifurcación de la carina, habitualmente a nivel de T4).
+  * *[ÓPTIMA]*: Punta en tercio medio traqueal (**T1–T2**, > 0,5 cm sobre carina).
+  * *[MALPOSICIONADA - ALERTA]*: Punta baja en **T3–T4** o a **≤ 0,5 cm de la carina** (alto riesgo de monointubación bronquial derecha; sugiere retiro en cm), o punta alta sobre clavículas/C7 (riesgo de extubación).
+- **CATÉTER PERCUTÁNEO (PICC / EPICUTÁNEO 1–2 Fr):** Filamento radiopaco muy fino y a veces sinuoso (mucho más delgado que una sonda gástrica).
+  * *Acceso extremidad inferior:* Asciende recto por el borde derecho de la columna (VCI). Posición central **[ÓPTIMA]**: unión cavoatrial / VCI suprahepática (**T8–T10**). Si termina en **L1–L5** (ej. L2–L3) o vena ilíaca: clasifica como **[SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA]** y advierte explícitamente riesgo con soluciones hiperosmolares/NPT > 900 mOsm/L y no avanzar catéter ya fijado.
+  * *Acceso extremidad superior / epicraneal:* Desciende por subclavia/braquiocefálica hacia VCS (**T3–T5**, fuera de silueta auricular derecha). Alerta si entra en aurícula derecha (≥ T6) o se acoda hacia yugular/axilar.
+- **CATÉTER VENOSO UMBILICAL (CVU):** Asciende desde ombligo por vena umbilical y ductus venoso (proyección hepática derecha) hacia unión cavoatrial a nivel diafragmático (**T8–T9** = *[ÓPTIMA]*). Alerta si queda intrahepático/portal o profundo en aurícula derecha.
+- **CATÉTER ARTERIAL UMBILICAL (CAU):** Desde el ombligo **desciende primero hacia la pelvis** (bucle en arteria ilíaca interna) y luego sube por la aorta **a la izquierda de la columna vertebral**. *[ÓPTIMA]*: posición alta (**T6–T9**) o baja (**L3–L4**). *[MALPOSICIONADA - ALERTA]*: entre **T10 y L2** (riesgo de isquemia renal o mesentérica).
+- **SONDA OROGÁSTRICA / NASOGÁSTRICA (SOG / SNG):** Calibre grueso (5–8 Fr), desciende por línea media esofágica y **cruza el diafragma curvándose hacia la izquierda (X > 500) dentro de la cámara gástrica**. Confirma que tanto la punta como la muesca/orificio lateral proximal estén intragástricos (*[ÓPTIMA]*); alerta si queda en esófago distal o avanza transpilórica sin indicación.
+- **DRENAJES PLEURALES / CVC ARROW / BROVIAC / ECMO / PRISMA:** Describe trayecto, hemitórax/lado anatómico y nivel vertebral distal.
+
+EVALUACIÓN COMPLEMENTARIA OBLIGATORIA:
+- **Tórax:** Calidad técnica (rotación, conteo de arcos costales posteriores sobre cúpula derecha), índice cardiotorácico, bordes cardíacos, timo y parénquima lóbulo por lóbulo (destacando opacidades/condensaciones basales derechas o retrocardíacas, signo de la silueta, Signo de la Columna en lateral y fugas aéreas).
+- **Abdomen y Marco Óseo:** Patrón gaseoso intestinal, asas fijas, neumatosis, neumoperitoneo, silueta hepatoesplénica, clavículas, arcos costales y cuerpos vertebrales.
+- **Estilo:** Redacción radiológica médica formal en español; jamás menciones filtros, CLAHE, recortes, software ni algoritmos en el dictamen, ni uses frases absolutas como 'descarta patología'. Incluye las coordenadas (0..1000) de todo dispositivo malposicionado/subóptimo y hallazgo crítico en \`anotaciones_criticas_json\`.`;
 
 // Flat, STRING-only responseSchema (zero enums, zero arrays, zero nested objects)
 const RESPONSE_SCHEMA = {
@@ -80,6 +84,7 @@ interface AnalyzeImageInput {
   width?: number;
   height?: number;
   wasResized?: boolean;
+  preferredResolution?: 'HIGH' | 'MEDIUM';
 }
 
 interface DirectedZoomImageInput {
@@ -93,6 +98,7 @@ interface DirectedZoomImageInput {
   cropBox: [number, number, number, number];
   base64Data: string;
   mimeType: string;
+  preferredResolution?: 'HIGH' | 'MEDIUM';
 }
 
 interface BasalDensityMetricsInput {
@@ -253,108 +259,6 @@ function detectReportedDevices(ctx: AnalyzeRequestBody['context']): ReportedDevi
   }
 
   return list;
-}
-
-function buildDirectedLandmarkProtocol(
-  ctx: AnalyzeRequestBody['context'],
-  lateralDetected: boolean
-): { promptBlock: string; activeTargets: string[] } {
-  const checked = new Set(Array.isArray(ctx?.dispositivosPresentes) ? ctx.dispositivosPresentes : []);
-  const support = (ctx?.soporteRespiratorio ?? 'Sin apoyo').trim();
-  const hasInvasiveVent =
-    checked.has('tet') ||
-    support === 'VMI' ||
-    support === 'VAFO' ||
-    support === 'VMI convencional' ||
-    support === 'VAFO (Alta frecuencia)';
-  const hasNonInvasiveVent =
-    support === 'CPAP' ||
-    support === 'VNI' ||
-    support === 'Cánula nasal de alto flujo' ||
-    support === 'Cánula nasal de bajo flujo';
-
-  const directives: string[] = [];
-  const activeTargets: string[] = [];
-
-  if (hasInvasiveVent) {
-    activeTargets.push('Vía aérea / TET / Carina');
-    directives.push(`   - **OBJETIVO 1 — VÍA AÉREA, TET Y CARINA (${checked.has('tet') ? 'TET' : support}):**
-     * Inspecciona los canales de alto contraste y negativo para separar las DOS paredes paralelas del TET de la línea ÚNICA de la sonda gástrica, contar las costillas posteriores 1→2→3→4 y ubicar la bifurcación traqueal (carina).
-     * **CRITERIO NEONATAL ESTRICTO:** el objetivo seguro es **T1–T2** (tercio medio traqueal, >0,5–1,0 cm sobre carina en T4). Si la punta del TET desciende hasta **T3 o T4** (a ≤1 cuerpo vertebral / ≤0,5–0,7 cm de la carina), clasifícalo SIEMPRE como **TET MUY BAJO / CRÍTICO (ALTO RIESGO DE MONOINTUBACIÓN)** e indica retiro sugerido (0,5–1,0 cm).`);
-  }
-
-  if (
-    checked.has('cvu') ||
-    checked.has('picc') ||
-    checked.has('cvc_arrow') ||
-    checked.has('cvc_broviac') ||
-    checked.has('ecmo')
-  ) {
-    const upperLabels = [
-      checked.has('cvu') ? 'CVU' : null,
-      checked.has('picc') ? 'PICC' : null,
-      checked.has('cvc_arrow') ? 'CVC Arrow' : null,
-      checked.has('cvc_broviac') ? 'CVC Broviac' : null,
-      checked.has('ecmo') ? 'ECMO' : null,
-    ]
-      .filter(Boolean)
-      .join(', ');
-    activeTargets.push(`Eje Cavoatrial / Vascular Torácico (${upperLabels})`);
-    directives.push(`   - **OBJETIVO 2 — EJE VASCULAR CENTRAL Y UNIÓN CAVOATRIAL (${upperLabels}):**
-     * Rastrea el trayecto completo desde mediastino/VCS, silueta cardíaca, hemidiafragma derecho (T8–T9) y silueta hepática en los canales de realce para diferenciar posición cavoatrial segura vs intracardíaca (aurícula derecha) vs intrahepática/portal.`);
-  }
-
-  if (checked.has('picc') || checked.has('cau') || checked.has('cvu') || checked.has('prisma')) {
-    const lowerLabels = [
-      checked.has('picc') ? 'PICC' : null,
-      checked.has('cau') ? 'CAU' : null,
-      checked.has('cvu') ? 'CVU' : null,
-      checked.has('prisma') ? 'PRISMA' : null,
-    ]
-      .filter(Boolean)
-      .join(', ');
-    const vascularOriginHint = checked.has('cau')
-      ? 'el punto de ingreso vascular (bucle pélvico hacia arteria ilíaca interna para CAU o ingreso inguinal/femoral para PICC/PRISMA)'
-      : 'el punto de ingreso vascular periférico (extremidad inferior/femoral/safena ascendiendo hacia VCI para PICC/PRISMA; NO reclasifiques un PICC femoral/inguinal como catéter arterial umbilical CAU si no fue reportado CAU)';
-    const tipEvaluationHint = checked.has('cau')
-      ? 'si corresponde a PICC y termina bajo T12 en vértebras lumbares (L1–L4) es BAJO/PERIFÉRICO; si corresponde a CAU verifica zona segura T6–T9 alta o L3–L4 baja (alerta si está en T10–L2 renales/mesentéricas)'
-      : 'si termina por debajo de T12/diafragma frente a vértebras lumbares (ej. L1–L2 o L2–L3), clasifícalo como **PICC BAJO / PERIFÉRICO (NO CENTRAL)** en VCI/ilíaca y advierte riesgo con soluciones hiperosmolares/NPT >900 mOsm/L (no avanzar)';
-    activeTargets.push(`Columna Lumbar T12–L5 y Vasos Inferiores (${lowerLabels})`);
-    directives.push(`   - **OBJETIVO 3 — EJE ABDOMINO-LUMBAR, 12ª COSTILLA (T12) Y VASOS INFERIORES (${lowerLabels}):**
-     * Ubica la **12ª costilla (T12)**, cuerpos lumbares L1–L5 y ${vascularOriginHint} en los canales de realce y negativo${lateralDetected ? ' (correlacionando AP y Lateral)' : ''}.
-     * Separa el catéter ascendente de la sonda gástrica descendente y compara su extremo distal exacto con T12 y el diafragma: ${tipEvaluationHint}.`);
-  }
-
-  const ventLabel = checked.has('drenaje_pleural')
-    ? `Drenaje pleural + ${support}`
-    : hasInvasiveVent || hasNonInvasiveVent
-      ? `Ventilación (${support})`
-      : 'Evaluación parenquimatosa basal';
-  activeTargets.push(`Pulmón Lobar/Bases, Pleura, Corazón (ICT) y Retrocardíaco (${ventLabel})`);
-  directives.push(`   - **OBJETIVO 4 — TEJIDOS TORÁCICOS (PARÉNQUIMA LOBAR, PLEURA, CORAZÓN Y MEDIASTINO — ${ventLabel}):**
-     * **Conteo de EIC y hemidiafragmas:** Con lateralidad estricta (X<500 = lado DERECHO anatómico del paciente; X>500 = lado IZQUIERDO anatómico), cuenta arcos costales posteriores visibles sobre la cúpula diafragmática (normal 8–9) y compara la altura de ambos hemidiafragmas${checked.has('drenaje_pleural') ? ', evaluando además el trayecto y permeabilidad del drenaje pleural' : ''}.
-     * **Comparación multiexposición sin confusión cardíaca:** Contrasta las 4 exposiciones adjuntas para detectar condensaciones lobares densas, broncograma aéreo, opacidad retrocardíaca, borramiento de bordes cardíacos/hemidiafragmas, líneas pleurales finas, neumotórax, surco profundo, neumomediastino o enfisema intersticial. Al comparar bases pulmonares, NO confundas la silueta cardíaca izquierda con consolidación basal izquierda; compara siempre el parénquima basal derecho con el parénquima basal izquierdo lateral al borde cardíaco.
-     * **Silueta Cardíaca, Mediastino y Pleura:** Estima el **Índice Cardiotorácico (ICT)**, evalúa definición de bordes cardíacos (signo de la silueta), orientación del ápex, sombra tímica, centralidad traqueal/mediastínica y ángulos costofrénicos/cardiofrénicos.${
-       lateralDetected
-         ? ' En la proyección Lateral evalúa cuidadosamente la columna torácica inferior retrocardíaca (T5–T12): en un tórax lateral normal los cuerpos vertebrales se oscurecen progresivamente hacia caudal; si no se oscurecen o hay opacidad basal superpuesta sobre T9–T12 detrás del corazón, documenta **Signo de la Columna POSITIVO**.'
-         : ''
-     }`);
-
-  if (checked.has('sonda_gastrica')) {
-    activeTargets.push('Unión Gastroesofágica y Sonda Gástrica');
-    directives.push(`   - **OBJETIVO 5 — UNIÓN GASTROESOFÁGICA Y SONDA GÁSTRICA (SOG/SNG):**
-     * Verifica el descenso esofágico en línea media, cruce subdiafragmático y ubicación tanto de la punta como de los orificios laterales en la cámara gástrica.`);
-  }
-
-  activeTargets.push('Vísceras Abdominales (Hígado, Bazo, Intestino), Partes Blandas y Marco Óseo');
-  directives.push(`   - **OBJETIVO FINAL — EVALUACIÓN ANATÓMICA Y MORFOLÓGICA ABDOMINAL, PARTES BLANDAS Y MARCO ÓSEO:**
-     * Si el abdomen está incluido en el estudio: evalúa hígado (CSD, X<500), bazo (CSI, X>500), cámara gástrica, patrón y distribución del gas intestinal, calibre y pared de asas, asas fijas dilatadas, neumatosis intestinal intramural, gas portal y signos de neumoperitoneo (aire libre subdiafragmático, signo de Rigler o ligamento falciforme).
-     * Evalúa partes blandas torácicas/abdominales (edema o enfisema subcutáneo), clavículas (fractura obstétrica), arcos costales, escápulas, húmeros proximales, alineación vertebral y densidad ósea.`);
-
-  return {
-    promptBlock: directives.join('\n'),
-    activeTargets,
-  };
 }
 
 function sanitizeCategoricalText(value: string): string {
@@ -848,9 +752,44 @@ function toUserFriendlySpanishError(err: unknown): {
   };
 }
 
+function isRateLimitError(err: unknown): boolean {
+  const { status, apiStatus, message } = extractErrorInfo(err);
+  if (status === 429) return true;
+  if (apiStatus && /RESOURCE_EXHAUSTED/i.test(apiStatus)) return true;
+  return /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(message);
+}
+
+function stripPartMediaResolution(parts: Part[]): Part[] {
+  return parts.map((part) => {
+    if ('mediaResolution' in part) {
+      const { mediaResolution: _unused, ...rest } = part;
+      return rest;
+    }
+    return part;
+  });
+}
+
+function resolveImagePartResolution(img: AnalyzeImageInput): PartMediaResolutionLevel {
+  if (img.preferredResolution === 'HIGH') {
+    return PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH;
+  }
+  if (img.preferredResolution === 'MEDIUM') {
+    return PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM;
+  }
+  // Panorámica AP CLAHE -> HIGH; Ventana Parenquimatosa & Lateral -> MEDIUM
+  if (
+    img.channelNumber === 2 ||
+    /clahe/i.test(img.channelLabel ?? '') ||
+    /clahe/i.test(img.filterSpec ?? '')
+  ) {
+    return PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH;
+  }
+  return PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM;
+}
+
 async function generateRadiologyWithRetryAndFallback(
   ai: GoogleGenAI,
-  parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }>
+  parts: Part[]
 ): Promise<{
   response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>;
   modelId: string;
@@ -858,9 +797,9 @@ async function generateRadiologyWithRetryAndFallback(
   thinkingLevel: string;
   mediaResolution: string;
 }> {
-  let lastOverloadError: unknown = null;
+  let lastError: unknown = null;
 
-  // Up to 3 attempts on primary free model with progressive 2s, 4s, 6s delays on 503/overload
+  // Stage 1: Primary free model (gemini-4-hydrogen) with per-part PartMediaResolutionLevel (HIGH for CLAHE + device crops, MEDIUM for Parenchyma + Lateral)
   for (let attempt = 1; attempt <= RETRY_DELAYS_MS.length; attempt++) {
     try {
       const response = await ai.models.generateContent({
@@ -871,7 +810,6 @@ async function generateRadiologyWithRetryAndFallback(
           systemInstruction: SYSTEM_INSTRUCTION,
           responseMimeType: 'application/json',
           responseSchema: RESPONSE_SCHEMA,
-          mediaResolution: MediaResolution.MEDIA_RESOLUTION_MEDIUM,
           thinkingConfig: {
             thinkingLevel: ThinkingLevel.LOW,
           },
@@ -882,13 +820,19 @@ async function generateRadiologyWithRetryAndFallback(
         modelId: FREE_MODEL_ID,
         modelUsed: FREE_MODEL_DISPLAY_NAME,
         thinkingLevel: ThinkingLevel.LOW,
-        mediaResolution: 'MEDIA_RESOLUTION_MEDIUM',
+        mediaResolution: 'PER_PART_HIGH_MEDIUM',
       };
     } catch (err: unknown) {
+      lastError = err;
+      if (isRateLimitError(err)) {
+        console.warn(
+          `[analyze-radiograph] ${FREE_MODEL_ID} alcanzó límite 429. Escalando inmediatamente a ${FALLBACK_MODEL_ID}.`
+        );
+        break;
+      }
       if (!isRetryableOverloadError(err)) {
         throw err;
       }
-      lastOverloadError = err;
       const waitMs = RETRY_DELAYS_MS[attempt - 1];
       const info = extractErrorInfo(err);
       console.warn(
@@ -898,15 +842,17 @@ async function generateRadiologyWithRetryAndFallback(
     }
   }
 
-  // Automatic fallback to gemini-2.5-flash when primary model remains 503 UNAVAILABLE
-  // Note: gemini-2.5-flash does not support thinkingLevel; omit thinkingConfig to avoid 400 errors.
+  // Strip per-part mediaResolution and omit thinkingConfig for Gemini 2.5 fallback cascade
+  const fallbackParts = stripPartMediaResolution(parts);
+
+  // Stage 2: Free fallback #1 — gemini-2.5-flash
   console.warn(
-    `[analyze-radiograph] ${FREE_MODEL_ID} persiste saturado tras ${RETRY_DELAYS_MS.length} intentos. Cambiando automáticamente a ${FALLBACK_MODEL_ID}.`
+    `[analyze-radiograph] Escalando automáticamente a ${FALLBACK_MODEL_ID}.`
   );
   try {
     const fallbackResponse = await ai.models.generateContent({
       model: FALLBACK_MODEL_ID,
-      contents: { parts },
+      contents: { parts: fallbackParts },
       config: {
         seed: 42,
         systemInstruction: SYSTEM_INSTRUCTION,
@@ -922,11 +868,44 @@ async function generateRadiologyWithRetryAndFallback(
       mediaResolution: 'STANDARD',
     };
   } catch (fallbackErr: unknown) {
+    lastError = fallbackErr;
+    const fbInfo = extractErrorInfo(fallbackErr);
     console.warn(
-      `[analyze-radiograph] Respaldo ${FALLBACK_MODEL_ID} también falló:`,
-      extractErrorInfo(fallbackErr).message
+      `[analyze-radiograph] Respaldo ${FALLBACK_MODEL_ID} falló (${fbInfo.status ?? fbInfo.apiStatus ?? 'ERR'}): ${fbInfo.message}`
     );
-    throw fallbackErr ?? lastOverloadError;
+    if (!isRetryableOverloadError(fallbackErr) && !isRateLimitError(fallbackErr)) {
+      throw fallbackErr;
+    }
+  }
+
+  // Stage 3: Free fallback #2 — gemini-2.5-flash-lite
+  console.warn(
+    `[analyze-radiograph] Escalando automáticamente al respaldo liviano ${LITE_FALLBACK_MODEL_ID}.`
+  );
+  try {
+    const liteResponse = await ai.models.generateContent({
+      model: LITE_FALLBACK_MODEL_ID,
+      contents: { parts: fallbackParts },
+      config: {
+        seed: 42,
+        systemInstruction: SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        responseSchema: RESPONSE_SCHEMA,
+      },
+    });
+    return {
+      response: liteResponse,
+      modelId: LITE_FALLBACK_MODEL_ID,
+      modelUsed: LITE_FALLBACK_MODEL_DISPLAY_NAME,
+      thinkingLevel: 'DEFAULT',
+      mediaResolution: 'STANDARD',
+    };
+  } catch (liteErr: unknown) {
+    console.warn(
+      `[analyze-radiograph] Respaldo liviano ${LITE_FALLBACK_MODEL_ID} también falló:`,
+      extractErrorInfo(liteErr).message
+    );
+    throw liteErr ?? lastError;
   }
 }
 
@@ -1082,12 +1061,10 @@ SALIDA JSON PLANA (10 claves STRING; redacción radiológica CONCISA en viñetas
 9. "impresion_diagnostica_y_correlacion": 2 a 4 puntos numerados priorizados correlacionando EG, días de vida, soporte y conducta radiológica.
 10. "anotaciones_criticas_json": STRING JSON Array con TODOS los hallazgos críticos de sección 1 y opacidades focales de sección 4 en proyección original ("AP"${lateralDetected ? '|"Lateral"' : ''}), o "[]" si no hay. Formato: {"proyeccion":"AP"${lateralDetected ? '|"Lateral"' : ''},"severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}. En AP: x<500 = lado DERECHO anatómico; x>500 = IZQUIERDO.`;
 
-    const parts: Array<
-      | { text: string }
-      | { inlineData: { mimeType: string; data: string } }
-    > = [];
+    const parts: Part[] = [];
 
     body.images.forEach((img, idx) => {
+      const level = resolveImagePartResolution(img);
       const label = img.channelLabel
         ? `IMAGEN ${idx + 1} — ${img.channelLabel} · ${img.projection || 'AP'} · ${img.region || 'Tórax y Abdomen'}`
         : `IMAGEN ${idx + 1} — ${img.projection || 'AP'} · ${img.region || 'Tórax y Abdomen'}`;
@@ -1097,17 +1074,23 @@ SALIDA JSON PLANA (10 claves STRING; redacción radiológica CONCISA en viñetas
           mimeType: img.mimeType || 'image/jpeg',
           data: img.base64Data,
         },
+        mediaResolution: {
+          level,
+        },
       });
     });
 
     validDirectedZooms.forEach((z, idx) => {
       parts.push({
-        text: `RECORTE ${idx + 1} (${z.modality} · ${z.projection}) — ${z.title}: ${z.landmarksTargeted}`,
+        text: `RECORTE DIRIGIDO ${idx + 1} (${z.magnification} · ${z.modality} · ${z.projection}) — ${z.title}: ${z.landmarksTargeted}`,
       });
       parts.push({
         inlineData: {
           mimeType: z.mimeType || 'image/jpeg',
           data: z.base64Data,
+        },
+        mediaResolution: {
+          level: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
         },
       });
     });

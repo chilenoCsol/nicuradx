@@ -202,33 +202,33 @@ export function App() {
         );
         const hasLateral = Boolean(lateralImg);
 
-        // Prepare 4 AP multi-exposure channels + basal density audit (1024px @ 0.80 JPEG),
-        // max 3 conditional directed zooms (640px @ 0.80 JPEG), and Lateral/secondary projections.
-        const [multiExposureResult, directedZooms, preparedSecondary] = await Promise.all([
+        // Asymmetric image budget (max 4–5 images, < 950 KB):
+        // 1) AP CLAHE + Edge (1280px, JPEG 0.85, HIGH)
+        // 2) AP Parenchyma Window (896px, JPEG 0.75, MEDIUM)
+        // 3) Lateral projection if attached (1024px, JPEG 0.80, MEDIUM)
+        // 4) Up to 2 conditional 3x/2x device crops (800px, JPEG 0.88, HIGH)
+        const [multiExposureResult, directedZooms, preparedLateral] = await Promise.all([
           generateMultiExposureChannels(primaryAp.dataUrl),
           generateDirectedLandmarkZooms(primaryAp.dataUrl, targetContext),
-          Promise.all(
-            secondaryImages.map(async (img) => {
-              const processed = await prepareStandardHighQualityProjection(img.dataUrl);
-              return {
+          lateralImg
+            ? prepareStandardHighQualityProjection(lateralImg.dataUrl).then((processed) => ({
                 base64Data: processed.base64Data,
                 mimeType: processed.mimeType,
                 width: processed.width,
                 height: processed.height,
                 wasResized: processed.wasResized,
-                projection: img.projection,
-                region: img.region,
-                name: img.name,
-              };
-            })
-          ),
+                projection: lateralImg.projection,
+                region: lateralImg.region,
+                name: lateralImg.name,
+                preferredResolution: 'MEDIUM' as const,
+              }))
+            : Promise.resolve(null),
         ]);
 
-        // Selective transmission (~70% lighter): ONLY AP Channel 1 (Standard) + Channel 2 (CLAHE + Unsharp)
-        // plus Lateral/secondary view if attached, while keeping all 4 channels available in the local UI pipeline.
-        const selectedApChannels = multiExposureResult.channels.filter(
-          (ch) => ch.channelNumber === 1 || ch.channelNumber === 2
-        );
+        // Keep all 4 channels available locally, transmit ONLY Channel 2 (CLAHE 1280px) & Channel 4 (Parénquima 896px)
+        const selectedApChannels = multiExposureResult.channels
+          .filter((ch) => ch.channelNumber === 2 || ch.channelNumber === 4)
+          .sort((a, b) => a.channelNumber - b.channelNumber);
 
         const preparedImages = [
           ...selectedApChannels.map((ch) => ({
@@ -243,13 +243,14 @@ export function App() {
             channelNumber: ch.channelNumber,
             channelLabel: ch.label,
             filterSpec: ch.filterSpec,
+            preferredResolution: ch.channelNumber === 2 ? ('HIGH' as const) : ('MEDIUM' as const),
           })),
-          ...preparedSecondary,
+          ...(preparedLateral ? [preparedLateral] : []),
         ];
 
         const preparedDirectedZooms = directedZooms
           .filter((z) => typeof z.base64Data === 'string' && z.base64Data.length >= 64)
-          .slice(0, 3)
+          .slice(0, 2)
           .map((z) => ({
             id: z.id,
             title: z.title,
@@ -261,6 +262,7 @@ export function App() {
             cropBox: z.cropBox,
             base64Data: z.base64Data!,
             mimeType: 'image/jpeg',
+            preferredResolution: 'HIGH' as const,
           }));
 
         const enrichedContext: ClinicalContext = {

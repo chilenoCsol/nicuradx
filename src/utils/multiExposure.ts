@@ -5,9 +5,14 @@ import type {
   MultiExposureChannel,
 } from '../types/radiology';
 
-const MAX_WIDTH_PX = 1024;
-const DIRECTED_ZOOM_MAX_PX = 640;
-const JPEG_QUALITY = 0.80;
+const AP_CLAHE_MAX_WIDTH_PX = 1280;
+const AP_CLAHE_JPEG_QUALITY = 0.85;
+const AP_PARENCHYMA_MAX_WIDTH_PX = 896;
+const AP_PARENCHYMA_JPEG_QUALITY = 0.75;
+const LATERAL_MAX_WIDTH_PX = 1024;
+const LATERAL_JPEG_QUALITY = 0.80;
+const DIRECTED_ZOOM_MAX_PX = 800;
+const DIRECTED_ZOOM_JPEG_QUALITY = 0.88;
 
 interface ChannelMeta {
   channelNumber: 1 | 2 | 3 | 4;
@@ -30,11 +35,11 @@ const CHANNEL_METAS: ChannelMeta[] = [
   {
     channelNumber: 2,
     id: 'canal-2-alto-contraste',
-    label: 'Canal 2 · Realce Dispositivos (De-Moiré + CLAHE + Edge)',
+    label: 'Canal 2 · Panorámica AP CLAHE + Realce de Bordes',
     shortLabel: 'CLAHE Dispositivos',
-    filterSpec: 'de-moiré + CLAHE(clip=2.6) + unsharp',
+    filterSpec: 'de-moiré + CLAHE(clip=2.8) + unsharp',
     purpose:
-      'Elimina moiré RGB del monitor y aplica contraste adaptativo local (CLAHE) + realce de bordes sin quemar vértebras ni hígado para rastrear PICC 1–2 Fr, TET, CUV/CUA y SOG.',
+      'Elimina moiré RGB del monitor y aplica contraste adaptativo local (CLAHE clip=2.8) + realce de bordes sin quemar vértebras ni hígado para rastrear PICC 1–2 Fr, TET, CUV/CUA y SOG.',
   },
   {
     channelNumber: 3,
@@ -48,11 +53,11 @@ const CHANNEL_METAS: ChannelMeta[] = [
   {
     channelNumber: 4,
     id: 'canal-4-bajo-contraste',
-    label: 'Canal 4 · Ventana Parenquimatosa (Bajo Contraste / Alto Brillo)',
+    label: 'Canal 4 · Panorámica AP Ventana Parenquimatosa',
     shortLabel: 'Parénquima',
     filterSpec: 'de-moiré + contrast(78%) brightness(122%)',
     purpose:
-      'Gradientes parenquimatosos sutiles, consolidaciones basales, elevación diafragmática y densidad retrocardíaca.',
+      'Bajo contraste / alto brillo optimizado para evaluar pulmón, consolidaciones basales, elevación diafragmática y abdomen.',
   },
 ];
 
@@ -71,17 +76,21 @@ function loadHtmlImage(sourceUrl: string): Promise<HTMLImageElement> {
   });
 }
 
-function computeTargetSize(naturalWidth: number, naturalHeight: number): {
+function computeTargetSize(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxWidthPx: number
+): {
   width: number;
   height: number;
   wasResized: boolean;
 } {
-  if (naturalWidth <= MAX_WIDTH_PX) {
+  if (naturalWidth <= maxWidthPx) {
     return { width: naturalWidth, height: naturalHeight, wasResized: false };
   }
-  const scale = MAX_WIDTH_PX / naturalWidth;
+  const scale = maxWidthPx / naturalWidth;
   return {
-    width: MAX_WIDTH_PX,
+    width: maxWidthPx,
     height: Math.max(1, Math.round(naturalHeight * scale)),
     wasResized: true,
   };
@@ -253,15 +262,21 @@ function applyUnsharpMask(
   return out;
 }
 
-function grayscaleToDataUrl(gray: Uint8Array, width: number, height: number): string {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
+function grayscaleToDataUrl(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  jpegQuality: number,
+  targetMaxWidthPx?: number
+): { dataUrl: string; width: number; height: number } {
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = width;
+  srcCanvas.height = height;
+  const srcCtx = srcCanvas.getContext('2d');
+  if (!srcCtx) {
     throw new Error('Tu navegador no permite crear un contexto Canvas 2D para multiexposición.');
   }
-  const imgData = ctx.createImageData(width, height);
+  const imgData = srcCtx.createImageData(width, height);
   const dst = imgData.data;
   for (let p = 0, i = 0; p < gray.length; p++, i += 4) {
     const v = gray[p];
@@ -270,8 +285,32 @@ function grayscaleToDataUrl(gray: Uint8Array, width: number, height: number): st
     dst[i + 2] = v;
     dst[i + 3] = 255;
   }
-  ctx.putImageData(imgData, 0, 0);
-  return canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+  srcCtx.putImageData(imgData, 0, 0);
+
+  if (targetMaxWidthPx && width > targetMaxWidthPx) {
+    const resized = computeTargetSize(width, height, targetMaxWidthPx);
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = resized.width;
+    outCanvas.height = resized.height;
+    const outCtx = outCanvas.getContext('2d');
+    if (!outCtx) {
+      throw new Error('Tu navegador no permite redimensionar el canal parenquimatoso en Canvas 2D.');
+    }
+    outCtx.imageSmoothingEnabled = true;
+    outCtx.imageSmoothingQuality = 'high';
+    outCtx.drawImage(srcCanvas, 0, 0, resized.width, resized.height);
+    return {
+      dataUrl: outCanvas.toDataURL('image/jpeg', jpegQuality),
+      width: resized.width,
+      height: resized.height,
+    };
+  }
+
+  return {
+    dataUrl: srcCanvas.toDataURL('image/jpeg', jpegQuality),
+    width,
+    height,
+  };
 }
 
 function computeMeanLuminanceInBox(
@@ -360,10 +399,11 @@ export async function generateMultiExposureChannels(
   const img = await loadHtmlImage(sourceUrl);
   const { width, height } = computeTargetSize(
     img.naturalWidth || img.width,
-    img.naturalHeight || img.height
+    img.naturalHeight || img.height,
+    AP_CLAHE_MAX_WIDTH_PX
   );
 
-  // Base Canvas for Channel 1 (Standard) and source pixel extraction
+  // Base Canvas at up to 1280px for Channel 1 (Standard) and source pixel extraction
   const baseCanvas = document.createElement('canvas');
   baseCanvas.width = width;
   baseCanvas.height = height;
@@ -375,7 +415,7 @@ export async function generateMultiExposureChannels(
   baseCtx.fillRect(0, 0, width, height);
   baseCtx.drawImage(img, 0, 0, width, height);
 
-  const ch1DataUrl = baseCanvas.toDataURL('image/jpeg', JPEG_QUALITY);
+  const ch1DataUrl = baseCanvas.toDataURL('image/jpeg', AP_CLAHE_JPEG_QUALITY);
   const basePixels = baseCtx.getImageData(0, 0, width, height).data;
 
   // Luminance extraction + LCD RGB De-Moiré
@@ -384,37 +424,48 @@ export async function generateMultiExposureChannels(
   // Numerical basal pulmonary radiodensity audit (0-255) on cleanGray
   const metricasBasales = computeBasalDensityAudit(cleanGray, width, height);
 
-  // Channel 2: True CLAHE + Unsharp Mask (reveals 1-2 Fr PICC, TET, CUV/CUA without highlight clipping)
-  const claheDevices = applyClahe(cleanGray, width, height, 8, 8, 2.6);
-  const ch2Gray = applyUnsharpMask(claheDevices, width, height, 0.85);
-  const ch2DataUrl = grayscaleToDataUrl(ch2Gray, width, height);
+  // Channel 2 (SENT HIGH-RES): AP Panoramic CLAHE (clip=2.8) + Unsharp Mask (1280px, JPEG 0.85)
+  const claheDevices = applyClahe(cleanGray, width, height, 8, 8, 2.8);
+  const ch2Gray = applyUnsharpMask(claheDevices, width, height, 0.9);
+  const ch2Out = grayscaleToDataUrl(ch2Gray, width, height, AP_CLAHE_JPEG_QUALITY);
 
-  // Channel 3: Radiographic Negative over CLAHE (kept for local UI panel inspection)
+  // Channel 3 (LOCAL UI): Radiographic Negative over CLAHE
   const claheNegBase = applyClahe(cleanGray, width, height, 8, 8, 2.2);
   const ch3Gray = new Uint8Array(claheNegBase.length);
   for (let i = 0; i < claheNegBase.length; i++) {
     const inv = 255 - claheNegBase[i];
     ch3Gray[i] = clampByte((inv - 128) * 1.18 + 128);
   }
-  const ch3DataUrl = grayscaleToDataUrl(ch3Gray, width, height);
+  const ch3Out = grayscaleToDataUrl(ch3Gray, width, height, LATERAL_JPEG_QUALITY);
 
-  // Channel 4: Parenchymal Window (kept for local UI panel inspection)
+  // Channel 4 (SENT MEDIUM-RES): AP Panoramic Parenchymal Window (896px, JPEG 0.75)
   const ch4Gray = new Uint8Array(cleanGray.length);
   for (let i = 0; i < cleanGray.length; i++) {
     const val = ((cleanGray[i] - 128) * 0.78 + 128) * 1.22;
     ch4Gray[i] = clampByte(val);
   }
-  const ch4DataUrl = grayscaleToDataUrl(ch4Gray, width, height);
+  const ch4Out = grayscaleToDataUrl(
+    ch4Gray,
+    width,
+    height,
+    AP_PARENCHYMA_JPEG_QUALITY,
+    AP_PARENCHYMA_MAX_WIDTH_PX
+  );
 
-  const dataUrls = [ch1DataUrl, ch2DataUrl, ch3DataUrl, ch4DataUrl];
+  const outputs = [
+    { dataUrl: ch1DataUrl, width, height },
+    ch2Out,
+    ch3Out,
+    ch4Out,
+  ];
 
   const channels = CHANNEL_METAS.map((meta, idx) => ({
     ...meta,
-    dataUrl: dataUrls[idx],
-    base64Data: extractBase64FromDataUrl(dataUrls[idx]),
+    dataUrl: outputs[idx].dataUrl,
+    base64Data: extractBase64FromDataUrl(outputs[idx].dataUrl),
     mimeType: 'image/jpeg',
-    width,
-    height,
+    width: outputs[idx].width,
+    height: outputs[idx].height,
   }));
 
   return { channels, metricasBasales };
@@ -431,7 +482,8 @@ export async function prepareStandardHighQualityProjection(sourceUrl: string): P
   const img = await loadHtmlImage(sourceUrl);
   const { width, height, wasResized } = computeTargetSize(
     img.naturalWidth || img.width,
-    img.naturalHeight || img.height
+    img.naturalHeight || img.height,
+    LATERAL_MAX_WIDTH_PX
   );
 
   const canvas = document.createElement('canvas');
@@ -446,7 +498,7 @@ export async function prepareStandardHighQualityProjection(sourceUrl: string): P
   ctx.fillRect(0, 0, width, height);
   ctx.drawImage(img, 0, 0, width, height);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+  const dataUrl = canvas.toDataURL('image/jpeg', LATERAL_JPEG_QUALITY);
   return {
     dataUrl,
     base64Data: extractBase64FromDataUrl(dataUrl),
@@ -460,7 +512,7 @@ export async function prepareStandardHighQualityProjection(sourceUrl: string): P
 interface LandmarkTileBlueprint {
   id: string;
   title: string;
-  magnification: '2×' | '4×';
+  magnification: '2×' | '3×' | '4×';
   modality: 'CLAHE' | 'Negativo' | 'Parénquima';
   projection: 'AP' | 'Lateral';
   triggerReason: string;
@@ -482,38 +534,26 @@ function buildDirectedTilePlan(context: ClinicalContext): LandmarkTileBlueprint[
     checked.has('cvc_broviac') ||
     checked.has('ecmo') ||
     checked.has('prisma');
+  const hasGastricTube = checked.has('sonda_gastrica');
 
   const plan: LandmarkTileBlueprint[] = [];
 
-  // 1. Always: Pulmonary Bases & Hemidiaphragms in Parenchyma window (low contrast / high brightness)
-  plan.push({
-    id: 'roi-bases-parenquima',
-    title: 'Bases Pulmonares y Hemidiafragmas',
-    magnification: '2×',
-    modality: 'Parénquima',
-    projection: 'AP',
-    triggerReason: 'Evaluación parenquimatosa basal y retrocardíaca',
-    landmarksTargeted:
-      'Base pulmonar derecha, área retrocardíaca izquierda, hemidiafragmas y ángulos costo/cardiofrénicos.',
-    cropBox: [260, 120, 620, 880],
-  });
-
-  // 2. Only if VMI, VAFO or TET: Airway, TET & Carina (T1-T4) in Negative modality
+  // 1. Only if VMI, VAFO or TET: 3x native zoom of Airway, TET & Carina (y: 12%..45%, x: 32%..68%) in Negative over CLAHE
   if (hasInvasiveVent) {
     plan.push({
       id: 'roi-tet-carina-negativo',
       title: 'Vía Aérea, TET y Carina (T1–T4)',
-      magnification: '4×',
+      magnification: '3×',
       modality: 'Negativo',
       projection: 'AP',
       triggerReason: checked.has('tet') ? `TET + ${support}` : `Soporte ${support}`,
       landmarksTargeted:
-        'Arcos costales posteriores 1–4 (T1–T4), doble pared de TET y bifurcación carinal (>0,5 cm).',
-      cropBox: [140, 320, 440, 680],
+        'Doble línea paralela del TET, arcos costales posteriores 1–4 (T1–T4) y bifurcación bronquial (carina en T4).',
+      cropBox: [120, 320, 450, 680],
     });
   }
 
-  // 3. Only if any vascular access consigned: Central & Lumbar Vascular Axis (T8-L5) in CLAHE
+  // 2. Only if PICC, CVU, CAU, Arrow, Broviac, ECMO or PRISMA: 3x native zoom of Central & Lumbar Vascular Axis (y: 18%..92%, x: 30%..70%) in CLAHE + high Unsharp Mask
   if (hasVascularAccess) {
     const vascularLabels = [
       checked.has('picc') ? 'PICC' : null,
@@ -529,18 +569,33 @@ function buildDirectedTilePlan(context: ClinicalContext): LandmarkTileBlueprint[
 
     plan.push({
       id: 'roi-eje-vascular-clahe',
-      title: 'Eje Vascular Central y Lumbar (T8–L5)',
-      magnification: '2×',
+      title: 'Eje Vascular Central y Lumbar (T3–L5)',
+      magnification: '3×',
       modality: 'CLAHE',
       projection: 'AP',
       triggerReason: vascularLabels,
       landmarksTargeted:
-        'Unión cavoatrial (T8–T9), VCI/aorta abdominal, 12ª costilla (T12) y cuerpos lumbares L1–L5.',
-      cropBox: [320, 260, 900, 740],
+        'Filamentos 1–2 Fr (PICC/CVU/CAU/CVC) sobre cuerpos vertebrales T3–L5, unión cavoatrial (T8–T10), 12ª costilla (T12) y diferenciación respecto a sonda gástrica.',
+      cropBox: [180, 300, 920, 700],
     });
   }
 
-  return plan.slice(0, 3);
+  // 3. Only if Sonda gástrica AND no active vascular crop already covering T10–L3: 2x crop of Gastroesophageal Junction & Gastric Bubble (y: 42%..84%, x: 35%..88%) in CLAHE
+  if (hasGastricTube && !hasVascularAccess) {
+    plan.push({
+      id: 'roi-sonda-gastrica-clahe',
+      title: 'Unión Gastroesofágica y Cámara Gástrica',
+      magnification: '2×',
+      modality: 'CLAHE',
+      projection: 'AP',
+      triggerReason: 'Sonda gástrica (SOG/SNG)',
+      landmarksTargeted:
+        'Descenso esofágico medial, cruce subdiafragmático, curvatura hacia cámara gástrica (X > 500), punta y muesca/orificio lateral proximal.',
+      cropBox: [420, 350, 840, 880],
+    });
+  }
+
+  return plan.slice(0, 2);
 }
 
 async function renderCroppedLandmarkTile(
@@ -556,11 +611,12 @@ async function renderCroppedLandmarkTile(
   const sw = Math.max(32, Math.min(natW - sx, Math.round(((xMaxN - xMinN) / 1000) * natW)));
   const sh = Math.max(32, Math.min(natH - sy, Math.round(((yMaxN - yMinN) / 1000) * natH)));
 
-  // Cap directed zoom tile to 640px max on longest side (JPEG 0.80) for ~70% token & payload reduction
+  // High-definition 800px max side (JPEG 0.88) preserving 3x native magnification on device crops
   const longestSide = Math.max(sw, sh);
-  const scale = Math.min(1.8, DIRECTED_ZOOM_MAX_PX / longestSide);
-  const outW = Math.min(DIRECTED_ZOOM_MAX_PX, Math.max(240, Math.round(sw * scale)));
-  const outH = Math.min(DIRECTED_ZOOM_MAX_PX, Math.max(240, Math.round(sh * scale)));
+  const maxZoomFactor = blueprint.magnification === '3×' ? 3.0 : 2.2;
+  const scale = Math.min(maxZoomFactor, DIRECTED_ZOOM_MAX_PX / longestSide);
+  const outW = Math.min(DIRECTED_ZOOM_MAX_PX, Math.max(280, Math.round(sw * scale)));
+  const outH = Math.min(DIRECTED_ZOOM_MAX_PX, Math.max(280, Math.round(sh * scale)));
 
   const canvas = document.createElement('canvas');
   canvas.width = outW;
@@ -581,11 +637,12 @@ async function renderCroppedLandmarkTile(
 
   let enhanced: Uint8Array;
   if (blueprint.modality === 'Negativo') {
-    const clahe = applyClahe(cleanGray, outW, outH, 6, 6, 2.4);
-    const sharp = applyUnsharpMask(clahe, outW, outH, 0.8);
+    // Radiographic Negative over CLAHE + Unsharp to delineate TET parallel lines & carina (T4)
+    const clahe = applyClahe(cleanGray, outW, outH, 6, 6, 2.6);
+    const sharp = applyUnsharpMask(clahe, outW, outH, 0.9);
     enhanced = new Uint8Array(sharp.length);
     for (let i = 0; i < sharp.length; i++) {
-      enhanced[i] = clampByte((255 - sharp[i] - 128) * 1.18 + 128);
+      enhanced[i] = clampByte((255 - sharp[i] - 128) * 1.2 + 128);
     }
   } else if (blueprint.modality === 'Parénquima') {
     const claheSoft = applyClahe(cleanGray, outW, outH, 6, 6, 1.7);
@@ -594,12 +651,12 @@ async function renderCroppedLandmarkTile(
       enhanced[i] = clampByte(((claheSoft[i] - 128) * 0.92 + 128) * 1.08);
     }
   } else {
-    // CLAHE + Unsharp Mask optimized for thin radiopaque lines & vertebral edges
-    const clahe = applyClahe(cleanGray, outW, outH, 6, 6, 2.8);
-    enhanced = applyUnsharpMask(clahe, outW, outH, 0.95);
+    // High-boost CLAHE + Unsharp Mask optimized for thin 1–2 Fr filaments over T3–L5
+    const clahe = applyClahe(cleanGray, outW, outH, 6, 6, 2.9);
+    enhanced = applyUnsharpMask(clahe, outW, outH, 1.05);
   }
 
-  const dataUrl = grayscaleToDataUrl(enhanced, outW, outH);
+  const encoded = grayscaleToDataUrl(enhanced, outW, outH, DIRECTED_ZOOM_JPEG_QUALITY);
   return {
     id: blueprint.id,
     title: blueprint.title,
@@ -609,10 +666,10 @@ async function renderCroppedLandmarkTile(
     triggerReason: blueprint.triggerReason,
     landmarksTargeted: blueprint.landmarksTargeted,
     cropBox: blueprint.cropBox,
-    dataUrl,
-    base64Data: extractBase64FromDataUrl(dataUrl),
-    width: outW,
-    height: outH,
+    dataUrl: encoded.dataUrl,
+    base64Data: extractBase64FromDataUrl(encoded.dataUrl),
+    width: encoded.width,
+    height: encoded.height,
   };
 }
 

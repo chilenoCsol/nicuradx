@@ -313,7 +313,7 @@ export interface MultiExposureChannel {
 export interface DirectedLandmarkZoom {
   id: string;
   title: string;
-  magnification: '2×' | '4×';
+  magnification: '2×' | '3×' | '4×';
   modality: 'CLAHE' | 'Negativo' | 'Parénquima';
   projection: 'AP' | 'Lateral';
   triggerReason: string;
