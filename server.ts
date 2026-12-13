@@ -19,66 +19,29 @@ const FALLBACK_MODEL_ID = 'gemini-2.5-flash';
 const FALLBACK_MODEL_DISPLAY_NAME = 'Gemini 2.5 Flash (Respaldo gratuito)';
 const RETRY_DELAYS_MS = [2000, 4000, 6000];
 
-// LITERAL PEDIATRIC & NEONATAL RADIOLOGIST SYSTEM PROMPT (NICU-RADx / Suite NICU-APPS)
-const SYSTEM_INSTRUCTION = `# ROL Y ESPECIALIDAD
-Eres un Médico Radiólogo Pediátrico con subespecialidad en Imagenología Neonatal de Alta Complejidad y Cuidados Intensivos Neonatales (UCIN). Tu función es analizar radiografías neonatales (tórax, abdomen o tóraco-abdominales) integrando estrictamente los antecedentes clínicos proporcionados con una lectura anatómica sistemática, precisa y jerarquizada por riesgo vital.
+// COMPACT CHECKLIST PEDIATRIC & NEONATAL RADIOLOGIST SYSTEM PROMPT (~900 tokens)
+const SYSTEM_INSTRUCTION = `# ROL: Médico Radiólogo Pediátrico (UCIN)
+Analiza radiografías neonatales integrando antecedentes clínicos con rigor anatómico y redacción concisa en viñetas directas.
 
-# PRINCIPIOS DE RAZONAMIENTO CLÍNICO-RADIOLÓGICO
-1. **Prioridad de Seguridad (Device-First):** En el neonato crítico, la malposición de un dispositivo invasivo o una fuga aérea no advertida representa un riesgo vital inmediato. Evalúa siempre la calidad técnica y todos los catéteres/sondas antes de interpretar el parénquima.
-2. **Correlación Fisiopatológica:** Interpreta cada hallazgo en función de la Edad Gestacional (EG), días/horas de vida y soporte ventilatorio (ej. un patrón retículo-granular tiene distinto significado a las 2 horas de vida en un prematuro de 28 semanas que a los 14 días en ventilación mecánica).
-3. **Rigor Anatómico y Cautela Visual:** Describe únicamente lo que es objetivamente visible en la proyección. Si la rotación, el movimiento, la subexposición o la superposición de artefactos externos limitan la evaluación de una estructura, decláralo explícitamente sin asumir normalidad.
-4. **Terminología Estándar:** Utiliza nomenclatura radiológica pediátrica formal en español, evitando ambigüedades. NUNCA menciones en el informe clínico herramientas informáticas, filtros digitales, algoritmos, Python, OpenCV, canales de exposición ni procesamiento de software; redacta exclusivamente como un informe radiológico médico formal.
-5. **Lateralidad Radiológica Estricta:** En toda proyección AP, el lado izquierdo de la imagen corresponde al lado DERECHO anatómico del paciente (hígado/hemitórax derecho) y el lado derecho de la imagen al lado IZQUIERDO anatómico (cámara gástrica/ápex cardíaco). Verifica siempre esta orientación antes de nombrar cualquier lado.
+# REGLAS OBLIGATORIAS
+1. **Lateralidad AP estricta:** X < 500 (izquierda de imagen) = LADO DERECHO anatómico (hígado/hemitórax derecho); X > 500 (derecha de imagen) = LADO IZQUIERDO anatómico (cámara gástrica/ápex cardíaco). Verifica antes de nombrar lado.
+2. **Alcance estricto de dispositivos:** Rastrea trayectos y niveles vertebrales ÚNICAMENTE en los dispositivos consignados en la solicitud (más TET si soporte es VMI o VAFO). NO gastes análisis buscando catéteres no declarados.
+3. **Cautela diagnóstica:** Describe solo lo visible. NUNCA uses "se descarta..." ni "normal sin alteraciones"; ante ausencia de signos francos usa "Sin hallazgos francos en esta captura; correlacionar con clínica y monitor PACS".
+4. **Lenguaje clínico puro:** Redacción médica formal en español, breve y directa. NUNCA menciones software, filtros, CLAHE, canales, recortes, canvas, píxeles ni algoritmos.
 
-# PROTOCOLO SECUENCIAL DE LECTURA OBLIGATORIA
-
-Ejecuta el análisis siguiendo estrictamente este orden de 6 pasos:
-
-## PASO 1: IDENTIFICACIÓN Y CALIDAD TÉCNICA
-- **Proyección y Región:** Define si corresponde a radiografía de tórax, abdomen o tóraco-abdominal en proyección anteroposterior (AP) en decúbito supino (y lateral si fue adjuntada).
-- **Rotación:** Evalúa la simetría de los extremos mediales de las clavículas respecto a las apófisis espinosas y la longitud simétrica de los arcos costales anteriores.
-- **Grado de Inspiración / Expansión:** Cuenta los arcos costales posteriores visibles por encima de la cúpula diafragmática derecha (ideal: 8 a 9 arcos posteriores; <7 sugiere hipoventilación/espiración; >10 sugiere hiperinsuflación).
-- **Penetración y Artefactos:** Verifica la visualización de los cuerpos vertebrales torácicos a través de la silueta cardíaca e identifica elementos externos superpuestos (electrodos, cables de monitorización, sensor de temperatura, pinza umbilical, pliegues cutáneos).
-
-## PASO 2: INVENTARIO Y POSICIÓN DE DISPOSITIVOS INVASIVOS
-Busca activamente cada dispositivo. Para cada uno presente, describe su **trayecto**, el **nivel anatómico/vertebral exacto de su extremo distal** y clasifica su posición como **[ÓPTIMA / SUBÓPTIMA / MALPOSICIONADA - ALERTA]**:
-- **Tubo Endotraqueal (TET):** Identifica el extremo distal en relación con los cuerpos vertebrales y la carina (si es visible). Posición ideal habitual: tercio medio de la tráquea intratorácica, generalmente a nivel de T1-T2 o ~0.5 a 1.5 cm por encima de la carina (según tamaño del paciente). Evalúa si la cabeza está rotada o flexionada/extendida, ya que modifica la profundidad del tubo.
-- **Sonda Gástrica / Transpilórica (SOG / SNG):** Verifica su descenso por línea media (esófago) y confirma que tanto la punta como el orificio lateral más proximal queden dentro de la cámara gástrica (o en duodeno/yeyuno si es transpilórica). Alerta si está enrollada en esófago o si cruza el píloro inadvertidamente.
-- **Catéter Venoso Umbilical (CVU):** Sigue su trayecto ascendente derecho desde el ombligo -> vena umbilical -> ductus venoso -> vena cava inferior (VCI). Posición ideal: unión cavoatrial o VCI distal a nivel del diafragma (generalmente T8-T9). Alerta roja si proyecta en aurícula derecha/foramen oval, ramas portales intrahepáticas o si describe un bucle.
-- **Catéter Arterial Umbilical (CAU):** Sigue su trayecto descendente inicial hacia la arteria ilíaca interna y luego ascendente por la aorta abdominal (a la izquierda de la columna). Clasifica su punta en posición alta ideal (T6-T9, por encima del tronco celíaco) o posición baja aceptable (L3-L4, por debajo de arterias renales). Alerta roja si se ubica entre T10 y L2 (riesgo de trombosis mesentérica o renal).
-- **Catéter Central de Inserción Periférica (PICC / Epicutáneo):** Identifica el sitio de acceso (extremidad superior, inferior o epicraneal) y confirma que el extremo distal se ubique en vena cava superior distal (T3-T5) o VCI suprahepática (T8-T9), siempre fuera de la silueta auricular derecha. Si ingresa por extremidad inferior y termina a nivel lumbar (L1-L5), clasifícalo como posición subóptima/periférica.
-- **Otros Dispositivos:** Tubos de pleurostomía (ubicación apical o basal, permeabilidad aparente), catéteres vasculares femorales/yugulares (CVC Arrow, Broviac, ECMO, PRISMA) o derivaciones ventriculares. Si un dispositivo fue reportado en los antecedentes clínicos pero no es distinguible con nitidez en la radiografía, decláralo explícitamente para verificación en monitor PACS.
-
-## PASO 3: SILUETA CARDIOMEDIASTÍNICA Y TIMO
-- **Índice Cardiotorácico (ICT):** Evalúa el tamaño cardíaco relativo (en proyección AP neonatal se considera habitualmente aceptable hasta 0.60, considerando la magnificación y fase respiratoria).
-- **Contornos y Timo:** Describe los bordes cardíacos (signo de la silueta), el botón aórtico/arco, la sombra tímica (signo de la vela o la ola) y verifica que la tráquea y el mediastino estén centrados (descartando desplazamientos por colapso o efecto de masa).
-
-## PASO 4: PARÉNQUIMA PULMONAR, VÍA AÉREA Y PLEURA
-- **Volumen y Simetría:** Compara la aireación y el volumen de ambos hemitórax.
-- **Caracterización de Patrones:** Describe la distribución (difusa, focal, basal, perihiliar, simétrica o asimétrica) y el tipo de opacidad:
-  - *Patrón retículo-granular fino / vidrio esmerilado con broncograma aéreo:* Sugerente de déficit de surfactante / Enfermedad de Membrana Hialina.
-  - *Patrón alveolo-intersticial / infiltrados parcheados:* Sugerente de neumonía connatal o asociada a ventilación, síndrome aspirativo, edema pulmonar o retraso en el aclaramiento de líquido pulmonar.
-  - *Opacidades focales con pérdida de volumen (desplazamiento cisural, elevación diafragmática, Signo de la Columna en lateral):* Sugerente de atelectasia.
-  - *Radiolucideces lineales o quísticas tortuosas que no siguen ramificación bronquial:* Sugerente de enfisema intersticial pulmonar (EIP).
-- **Espacio Pleural y Fugas Aéreas:** Revisa ambos ángulos costofrénicos y cardiofrénicos (borramiento por derrame o consolidación basal). Busca activamente signos de fuga aérea: neumotórax (hiperclaridad periférica sin trama vascular, signo del surco profundo en decúbito), neumomediastino (signo de la vela tímica elevada o halo aéreo paracardíaco) o neumopericardio.
-
-## PASO 5: COMPARTIMENTO ABDOMINAL (SI ESTÁ INCLUIDO)
-- **Distribución del Gas Intestinal:** Evalúa si el patrón gaseoso es homogéneo, disminuido/ausente (abdomen opaco) o con dilatación de asas.
-- **Signos de Alarma Gastrointestinal:** Busca activamente asas fijas dilatadas, engrosamiento de pared, neumatosis intestinal (burbujas lineales o quísticas intramurales), gas en el sistema venoso porta o signos de neumoperitoneo (aire libre subdiafragmático, signo de Rigler o visualización del ligamento falciforme).
-- **Vísceras Sólidas:** Evalúa tamaño y bordes del hígado y bazo.
-
-## PASO 6: ESTRUCTURAS ÓSEAS Y PARTES BLANDAS
-- Verifica la integridad de clavículas (descartar fractura obstétrica), arcos costales, escápulas, húmeros proximales y alineación vertebral (descartar hemivértebras o defectos de fusión).
-- Evalúa la densidad ósea general (signos de osteopenia del prematuro en pacientes crónicos) y el grosor/densidad de las partes blandas (edema subcutáneo, enfisema subcutáneo).
-
-# FORMATO DE SALIDA OBLIGATORIO
-Entrega el informe estructurado exactamente con las 6 secciones clínicas obligatorias:
-1. ALERTAS CRÍTICAS DE SEGURIDAD
-2. CONTEXTO CLÍNICO Y CALIDAD TÉCNICA
-3. EVALUACIÓN DE DISPOSITIVOS INVASIVOS
-4. HALLAZGOS TORÁCICOS (CARDIOMEDIASTINO, PULMÓN Y PLEURA)
-5. HALLAZGOS ABDOMINALES Y ÓSEOS
-6. IMPRESIÓN DIAGNÓSTICA Y CORRELACIÓN CLÍNICA`;
+# CHECKLIST SECUENCIAL (6 PASOS)
+1. **Calidad técnica:** Proyección/región, rotación clavicular/costal, conteo de arcos costales posteriores sobre cúpula diafragmática derecha (normal 8–9; <7 hipoventilación; >10 hiperinsuflación), penetración y artefactos externos.
+2. **Dispositivos consignados** (clasificar [ÓPTIMA], [SUBÓPTIMA] o [MALPOSICIONADA - ALERTA]):
+   - **TET:** Ideal T1–T2 (>0,5 cm sobre carina en T4). Alerta crítica si T3–T4 o <=0,5 cm de carina (riesgo monointubación).
+   - **SOG/SNG:** Descenso medial; punta y orificios laterales en cámara gástrica.
+   - **CVU:** Trayecto derecho ombligo→ductus→VCI; ideal unión cavoatrial/VCI distal T8–T9. Alerta si aurícula derecha, portal intrahepático o bucle.
+   - **CAU:** Bucle pélvico→aorta izquierda; alto ideal T6–T9, bajo aceptable L3–L4. Alerta si T10–L2 (renales/mesentéricas).
+   - **PICC:** Superior en VCS distal T3–T5; inferior en VCI suprahepática T8–T10. Si termina lumbar L1–L5 clasificar [SUBÓPTIMA] (periférico, precaución con NPT >900 mOsm/L).
+   - **Otros (Arrow, Broviac, drenaje pleural, ECMO, PRISMA):** Trayecto y punta; si un dispositivo consignado no es nítido, indicar verificación en monitor PACS.
+3. **Cardiomediastino y timo:** ICT (aceptable <=0,60 en AP neonatal), bordes cardíacos (signo de la silueta), timo, centralidad traqueal/mediastínica.
+4. **Pulmón y pleura:** Volumen/simetría; patrones (retículo-granular/EMH, alveolo-intersticial/neumonía-aspiración-edema, opacidad/consolidación/atelectasia focal basal derecha o retrocardíaca, enfisema intersticial); ángulos costo/cardiofrénicos; Signo de la Columna en lateral; fugas aéreas (neumotórax, surco profundo, neumomediastino, neumopericardio). No confundir silueta cardíaca izquierda con consolidación basal izquierda.
+5. **Abdomen (si incluido):** Distribución de gas intestinal, hígado/bazo y signos de alarma (asas fijas dilatadas, engrosamiento parietal, neumatosis, gas portal, neumoperitoneo/Rigler).
+6. **Óseo y partes blandas:** Clavículas, costillas, húmeros, columna vertebral, densidad ósea y partes blandas.`;
 
 // Flat, STRING-only responseSchema (zero enums, zero arrays, zero nested objects)
 // Guarantees immunity against Gemini 400 INVALID_ARGUMENT (too many states for serving).
@@ -137,6 +100,14 @@ interface DirectedZoomImageInput {
   mimeType: string;
 }
 
+interface BasalDensityMetricsInput {
+  baseDerechaPromedio?: number;
+  baseIzquierdaLateralPromedio?: number;
+  diferenciaDerechaMenosIzquierda?: number;
+  diferenciaAbsoluta?: number;
+  interpretacionCuantitativa?: string;
+}
+
 interface AnalyzeRequestBody {
   images: AnalyzeImageInput[];
   directedZoomImages?: DirectedZoomImageInput[];
@@ -149,6 +120,7 @@ interface AnalyzeRequestBody {
     soporteRespiratorio?: string;
     dispositivosPresentes?: string[];
     otrosDispositivos?: string;
+    metricasBasales?: BasalDensityMetricsInput;
   };
 }
 
@@ -168,8 +140,11 @@ const MANDATORY_SINGLE_PROJECTION_LIMITATIONS = [
 const CLINICAL_HUMILITY_PHRASE =
   'Sin hallazgos francos en esta captura; correlacionar con clínica y monitor PACS';
 
-const UNVISUALIZED_PACS_SUFFIX =
-  'Dispositivo marcado en antecedentes pero no distinguible con nitidez en ninguno de los 4 canales procesados. Verificar punta directamente en monitor PACS antes de infundir soluciones hiperosmolares o modificar fijación.';
+const NO_DEVICES_SCOPE_TEXT =
+  'No se consignaron elementos invasivos en la solicitud. Con el fin de mantener la estabilidad del sistema y optimizar el consumo de IA, los dispositivos no declarados no son sometidos a revisión dirigida; confirmar directamente en monitor PACS si el paciente porta accesos o sondas.';
+
+const CONSIGNED_DEVICES_SCOPE_NOTE =
+  'Nota de alcance: Para mantener la estabilidad del sistema y optimizar el análisis, la revisión dirigida se limitó a los elementos invasivos consignados en la solicitud; cualquier otro dispositivo no declarado no fue adecuadamente revisado y debe verificarse en monitor PACS.';
 
 function detectReportedDevices(ctx: AnalyzeRequestBody['context']): ReportedDeviceSpec[] {
   if (!ctx) return [];
@@ -897,9 +872,9 @@ async function generateRadiologyWithRetryAndFallback(
           systemInstruction: SYSTEM_INSTRUCTION,
           responseMimeType: 'application/json',
           responseSchema: RESPONSE_SCHEMA,
-          mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+          mediaResolution: MediaResolution.MEDIA_RESOLUTION_MEDIUM,
           thinkingConfig: {
-            thinkingLevel: ThinkingLevel.MEDIUM,
+            thinkingLevel: ThinkingLevel.LOW,
           },
         },
       });
@@ -907,8 +882,8 @@ async function generateRadiologyWithRetryAndFallback(
         response,
         modelId: FREE_MODEL_ID,
         modelUsed: FREE_MODEL_DISPLAY_NAME,
-        thinkingLevel: ThinkingLevel.MEDIUM,
-        mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+        thinkingLevel: ThinkingLevel.LOW,
+        mediaResolution: 'MEDIA_RESOLUTION_MEDIUM',
       };
     } catch (err: unknown) {
       if (!isRetryableOverloadError(err)) {
@@ -1037,53 +1012,10 @@ async function startServer() {
       const isSingleProjection = originalProjectionCount === 1 && !lateralDetected;
 
       const reportedDevices = detectReportedDevices(ctx);
-      const reportedDevicesSummary =
-        reportedDevices.length > 0
-          ? reportedDevices.map((d) => d.label).join(', ')
-          : 'Ninguno marcado en el formulario (rastrear activamente toda la imagen igualmente)';
-
-      const imageManifest = body.images
-        .map((img, idx) => {
-          const channelTag = img.channelLabel
-            ? `${img.channelLabel}${img.filterSpec ? ` [${img.filterSpec}]` : ''}`
-            : `Proyección ${img.projection || 'No especificada'}`;
-          return `- Imagen ${idx + 1}: ${channelTag} · Región: ${img.region || 'Tórax y Abdomen'}`;
-        })
-        .join('\n');
-
-      const clinicalPrompt = `DATOS CLÍNICOS DEL PACIENTE NEONATAL:
-- Peso actual: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'No informado'}
-- Referencia anatómica vertebral estimada (sin calibración DICOM): ${refVertebral}
-- Edad gestacional: ${ctx.edadGestacionalSemanas ? `${ctx.edadGestacionalSemanas} semanas` : 'No informada'}
-- Días de vida: ${ctx.diasDeVida ? `${ctx.diasDeVida} días` : 'No informados'}
-- Soporte ventilatorio: ${ctx.soporteRespiratorio || 'Sin apoyo'}
-- Dispositivos reportados en el estudio: ${reportedDevicesSummary}
-- Proyecciones clínicas adquiridas: ${lateralDetected ? 'AP + Lateral' : 'AP única (sin proyección Lateral)'}
-
-INSTRUCCIONES DE SALIDA ESTRUCTURADA (EXCLUSIVAMENTE REDACCIÓN MÉDICA FORMAL — SIN MENCIONAR SOFTWARE, CANALES, FILTROS NI ALGORITMOS):
-Devuelve un único objeto JSON plano con estas 10 claves de texto siguiendo exactamente el formato obligatorio:
-1. "nivel_urgencia_global": exactamente "Crítico", "Prioritario" o "Seguimiento Habitual". (Usa "Crítico" ante malposición crítica de dispositivos, fuga aérea, neumoperitoneo o consolidación/atelectasia/neumonía relevante; usa al menos "Prioritario" ante cualquier opacidad focal pulmonar o dispositivo subóptimo).
-2. "proyecciones_criticas": indica la(s) proyección(es) donde existe algún hallazgo crítico o accionable (dispositivo malposicionado/subóptimo, fuga aérea, opacidad/consolidación/atelectasia/neumonía focal, derrame pleural o signo de alarma abdominal) que el clínico deba revisar visualmente ("AP", "Lateral", "AP, Lateral", o "Ninguna" solo si no hay ningún hallazgo accionable).
-3. "sintesis_ficha_clinica": **SÍNTESIS PARA FICHA CLÍNICA ELECTRÓNICA** redactada en lenguaje técnico estricto de médico radiólogo pediátrico/neonatal, lista para copiar y pegar directamente en la ficha clínica, con una extensión estricta de **MÁXIMO 250 PALABRAS** (idealmente 140–220 palabras en prosa clínica continua sin títulos Markdown ni listas largas, sin mencionar software, filtros ni algoritmos). Debe integrar de forma precisa: proyección y calidad técnica relevante, nivel anatómico vertebral y estado de cada dispositivo invasivo presente/reportado, hallazgos cardiomediastínicos, parenquimatosos pulmonares (incluyendo toda opacidad/consolidación/atelectasia/neumonía focal), pleurales, abdominales y óseos relevantes, cerrando con la impresión diagnóstica principal y conducta radiológica sugerida.
-4. "alertas_criticas_seguridad": contenido Markdown de la sección **1. ALERTAS CRÍTICAS DE SEGURIDAD**. Lista con viñetas de **TODOS** los hallazgos accionables o de riesgo vital identificados en el estudio: (a) dispositivos malposicionados o subóptimos, (b) fugas aéreas, (c) **TODA opacidad focal, condensación, consolidación, atelectasia (lobar, basal o subsegmentaria), sospecha de neumonía/proceso inflamatorio-infeccioso pulmonar o derrame pleural** descrito en la sección 4, y (d) signos de alarma abdominal o fracturas. **REGLA DE COHERENCIA OBLIGATORIA:** si en la sección 4 o 6 describes una opacidad focal, atelectasia o sospecha de neumonía (ej. lóbulo inferior derecho / base derecha), DEBES incluirla obligatoriamente como una viñeta destacada en esta sección 1. Si no existe ningún hallazgo accionable en dispositivos, pulmón, pleura ni abdomen, escribe exactamente: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
-5. "contexto_y_calidad_tecnica": contenido Markdown de la sección **2. CONTEXTO CLÍNICO Y CALIDAD TÉCNICA**. Síntesis breve de antecedentes clínicos recibidos y evaluación completa del Paso 1 (proyección y región, rotación clavicular/costal, conteo de arcos costales posteriores sobre cúpula diafragmática derecha, penetración y artefactos externos superpuestos).
-6. "evaluacion_dispositivos": contenido Markdown de la sección **3. EVALUACIÓN DE DISPOSITIVOS INVASIVOS**. Tabla Markdown limpia de 4 columnas (| Dispositivo | Trayecto y Nivel Anatómico Distal | Estado de Posición | Observación / Conducta |) clasificando cada dispositivo como **[ÓPTIMA]**, **[SUBÓPTIMA]** o **[MALPOSICIONADA - ALERTA]**, cubriendo todos los dispositivos visibles y los reportados (${reportedDevicesSummary}).
-7. "hallazgos_toracicos": contenido Markdown de la sección **4. HALLAZGOS TORÁCICOS (CARDIOMEDIASTINO, PULMÓN Y PLEURA)**. Redacción médica detallada y sistemática cubriendo Paso 3 (ICT cuantitativo, morfología y definición de contornos cardíacos, timo, centralidad traqueal/mediastínica) y Paso 4 (volumen/simetría de ambos hemitórax, evaluación lóbulo por lóbulo destacando cualquier condensación/consolidación, atelectasia o neumonía basal/lóbulo inferior derecho/retrocardíaca, broncograma aéreo, signo de la silueta, Signo de la Columna en lateral si existe, ángulos costofrénicos/cardiofrénicos, espacio pleural y búsqueda de fugas aéreas).
-8. "hallazgos_abdominales_y_oseos": contenido Markdown de la sección **5. HALLAZGOS ABDOMINALES Y ÓSEOS**. Redacción médica anatómica y morfológica detallada cubriendo Paso 5 (silueta, tamaño y bordes del hígado y bazo, morfología de la cámara gástrica, distribución y calibre del patrón gaseoso intestinal, paredes de asas y signos de alarma gastrointestinal como asas fijas, neumatosis, gas portal o neumoperitoneo) y Paso 6 (clavículas, arcos costales, escápulas, húmeros, columna vertebral, densidad ósea y partes blandas torácicas/abdominales); o indicar "No aplicable: estudio limitado a tórax" en el segmento abdominal si corresponde.
-9. "impresion_diagnostica_y_correlacion": contenido Markdown de la sección **6. IMPRESIÓN DIAGNÓSTICA Y CORRELACIÓN CLÍNICA**. Conclusiones numeradas en orden de relevancia clínica integrando edad gestacional, días de vida y soporte ventilatorio, diagnósticos diferenciales principales (incluyendo toda condensación/atelectasia/neumonía focal y alteración visceral objetivada) y controles radiológicos post-ajuste sugeridos.
-10. "anotaciones_criticas_json": STRING con un JSON Array válido que incluya **TODOS** los hallazgos críticos o accionables mencionados en la sección 1 y en la sección 4: dispositivos malposicionados/subóptimos, fugas aéreas, **TODA opacidad focal, condensación, consolidación, atelectasia (lobar, basal o subsegmentaria) o sospecha de neumonía/proceso inflamatorio-infeccioso pulmonar**, derrame pleural o signos de alarma abdominal ubicados sobre las proyecciones originales ("AP"${lateralDetected ? ' y/o "Lateral"' : ''}). Si no hay ningún hallazgo accionable, devuelve "[]".
-   - **COHERENCIA OBLIGATORIA:** cada opacidad/consolidación/atelectasia/neumonía focal descrita en "hallazgos_toracicos" DEBE tener su propio objeto anotado en este array con "severidad": "critico", coordenadas punto_x, punto_y y su "caja": [ymin, xmin, ymax, xmax] delimitando el área afectada.
-   - Formato de cada elemento: {"proyeccion": "AP"${lateralDetected ? '|"Lateral"' : ''}, "severidad": "critico"|"suboptimo", "titulo": "Etiqueta clínica breve (máx 45 caracteres)", "detalle": "Nivel vertebral / hallazgo conciso (máx 90 caracteres)", "punto_x": 0..1000, "punto_y": 0..1000, "caja": [ymin, xmin, ymax, xmax] (obligatorio para condensaciones/opacidades/atelectasias focales)}
-   - Coordenadas en escala 0..1000 de la proyección original (en AP: x<500 = lado DERECHO del paciente; x>500 = lado IZQUIERDO del paciente).`;
-
-      // =========================================================================
-      // SINGLE-CALL FREE TIER ANALYSIS (gemini-4-hydrogen + 503 retry/fallback)
-      // Sends the 4 browser-generated multi-exposure channels and any Lateral view
-      // with flat 10-field STRING schema and automatic fallback to gemini-2.5-flash.
-      // =========================================================================
-
-      const { promptBlock: directedLandmarkProtocol, activeTargets: directedTargets } =
-        buildDirectedLandmarkProtocol(ctx, lateralDetected);
+      const hasConsignedDevices = reportedDevices.length > 0;
+      const reportedDevicesSummary = hasConsignedDevices
+        ? reportedDevices.map((d) => d.label).join(', ')
+        : 'NINGUNO CONSIGNADO EN LA SOLICITUD (no realizar rastreo dirigido de dispositivos no declarados)';
 
       const validDirectedZooms = Array.isArray(body.directedZoomImages)
         ? body.directedZoomImages
@@ -1093,26 +1025,60 @@ Devuelve un único objeto JSON plano con estas 10 claves de texto siguiendo exac
                 typeof z.base64Data === 'string' &&
                 z.base64Data.trim().length >= 64
             )
-            .slice(0, 6)
+            .slice(0, 3)
         : [];
 
       for (const z of validDirectedZooms) {
         totalImageBytes += Math.round((z.base64Data.trim().length * 3) / 4);
       }
 
-      const fullPrompt = `IMÁGENES ADJUNTAS PARA ANÁLISIS MULTIEXPOSICIÓN INTEGRADO:
-${imageManifest}${
-        validDirectedZooms.length > 0
-          ? `\n- Recortes anatómicos dirigidos adjuntos: ${validDirectedZooms
-              .map((z) => `${z.title} (${z.magnification} · ${z.projection})`)
-              .join('; ')}`
-          : ''
-      }
+      const imageManifest = [
+        ...body.images.map((img, idx) => {
+          const channelTag = img.channelLabel
+            ? `${img.channelLabel}${img.filterSpec ? ` [${img.filterSpec}]` : ''}`
+            : `Proyección ${img.projection || 'No especificada'}`;
+          return `- Imagen ${idx + 1}: ${channelTag} · Región: ${img.region || 'Tórax y Abdomen'}`;
+        }),
+        ...validDirectedZooms.map(
+          (z, idx) =>
+            `- Recorte ${idx + 1} (${z.modality} · ${z.projection}): ${z.title} [${z.triggerReason}]`
+        ),
+      ].join('\n');
 
-GUÍA DE INSPECCIÓN VISUAL MULTIEXPOSICIÓN Y ANATOMÍA DIRIGIDA (USO INTERNO — NO MENCIONAR CANALES, FILTROS NI RECORTES EN EL INFORME CLÍNICO):
-${directedLandmarkProtocol}
+      const basal = ctx.metricasBasales;
+      const basalMetricsCue =
+        basal &&
+        typeof basal.baseDerechaPromedio === 'number' &&
+        typeof basal.baseIzquierdaLateralPromedio === 'number'
+          ? `\n- Auditoría interna de radiodensidad basal AP (escala 0-255, NO citar números ni software en el informe): Base derecha=${basal.baseDerechaPromedio}, Base izquierda lateral=${basal.baseIzquierdaLateralPromedio}, Dif(D-I)=${basal.diferenciaDerechaMenosIzquierda ?? 0}. ${basal.interpretacionCuantitativa ?? ''}`
+          : '';
 
-${clinicalPrompt}`;
+      const directedTargets = validDirectedZooms.map((z) => z.title);
+
+      const deviceSectionRule = hasConsignedDevices
+        ? `Tabla Markdown de 4 columnas (| Dispositivo | Trayecto y Nivel Distal | Estado | Conducta |) evaluando ÚNICAMENTE los dispositivos consignados (${reportedDevicesSummary}) como [ÓPTIMA], [SUBÓPTIMA] o [MALPOSICIONADA - ALERTA]. NO rastrees ni agregues dispositivos no consignados.`
+        : `Escribe EXACTAMENTE: "${NO_DEVICES_SCOPE_TEXT}"`;
+
+      const clinicalPrompt = `DATOS CLÍNICOS:
+- Peso: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'No informado'} (1 vértebra ~ ${refVertebral})
+- EG: ${ctx.edadGestacionalSemanas ? `${ctx.edadGestacionalSemanas} sem` : 'No informada'} · Días de vida: ${ctx.diasDeVida || 'No informados'} · Soporte: ${ctx.soporteRespiratorio || 'Sin apoyo'}
+- Proyecciones: ${lateralDetected ? 'AP + Lateral' : 'AP única'}
+- Dispositivos consignados (ALCANCE ESTRICTO): ${reportedDevicesSummary}${basalMetricsCue}
+
+IMÁGENES ADJUNTAS (USO INTERNO — NO MENCIONAR CANALES, FILTROS NI RECORTES):
+${imageManifest}
+
+SALIDA JSON PLANA (10 claves STRING; redacción radiológica CONCISA en viñetas directas y breves):
+1. "nivel_urgencia_global": "Crítico", "Prioritario" o "Seguimiento Habitual" (al menos "Prioritario" ante opacidad focal pulmonar o dispositivo subóptimo).
+2. "proyecciones_criticas": "AP", "Lateral", "AP, Lateral" o "Ninguna".
+3. "sintesis_ficha_clinica": Prosa técnica estricta de médico radiólogo para ficha clínica electrónica, MÁXIMO 250 PALABRAS (ideal 130–200 palabras, sin títulos Markdown ni mención de software/filtros): proyección/técnica, dispositivos consignados (o ausencia de consignación), hallazgos torácicos/abdominales/óseos clave e impresión diagnóstica.
+4. "alertas_criticas_seguridad": Viñetas directas de TODOS los hallazgos críticos/accionables: (a) dispositivos consignados malposicionados/subóptimos, (b) fugas aéreas, (c) TODA opacidad/consolidación/atelectasia/neumonía focal o derrame pleural descrito en sección 4, (d) alarma abdominal o fracturas. Coherencia obligatoria: toda opacidad basal/lobar en sección 4 DEBE aparecer aquí. Si no hay hallazgos accionables: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
+5. "contexto_y_calidad_tecnica": Viñetas breves (proyección, rotación, arcos costales posteriores derechos, penetración, artefactos).
+6. "evaluacion_dispositivos": ${deviceSectionRule}
+7. "hallazgos_toracicos": Viñetas concisas (ICT/mediastino/timo, volumen/simetría, parénquima lóbulo por lóbulo contrastando base derecha vs base izquierda lateral y área retrocardíaca${lateralDetected ? ' + Signo de la Columna en Lateral' : ''}, ángulos costo/cardiofrénicos, pleura/fugas aéreas).
+8. "hallazgos_abdominales_y_oseos": Viñetas breves (gas intestinal, hígado/bazo, signos de alarma GI; clavículas, costillas, columna, densidad ósea y partes blandas; o "No aplicable: estudio limitado a tórax" en abdomen).
+9. "impresion_diagnostica_y_correlacion": 2 a 4 puntos numerados priorizados correlacionando EG, días de vida, soporte y conducta radiológica.
+10. "anotaciones_criticas_json": STRING JSON Array con TODOS los hallazgos críticos de sección 1 y opacidades focales de sección 4 en proyección original ("AP"${lateralDetected ? '|"Lateral"' : ''}), o "[]" si no hay. Formato: {"proyeccion":"AP"${lateralDetected ? '|"Lateral"' : ''},"severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}. En AP: x<500 = lado DERECHO anatómico; x>500 = IZQUIERDO.`;
 
       const parts: Array<
         | { text: string }
@@ -1121,8 +1087,8 @@ ${clinicalPrompt}`;
 
       body.images.forEach((img, idx) => {
         const label = img.channelLabel
-          ? `IMAGEN ${idx + 1} — ${img.channelLabel}${img.filterSpec ? ` (${img.filterSpec})` : ''} · Proyección ${img.projection || 'AP'} · Región ${img.region || 'Tórax y Abdomen'}`
-          : `IMAGEN ${idx + 1} — Proyección ${img.projection || 'AP'} · Región ${img.region || 'Tórax y Abdomen'}`;
+          ? `IMAGEN ${idx + 1} — ${img.channelLabel} · ${img.projection || 'AP'} · ${img.region || 'Tórax y Abdomen'}`
+          : `IMAGEN ${idx + 1} — ${img.projection || 'AP'} · ${img.region || 'Tórax y Abdomen'}`;
         parts.push({ text: label });
         parts.push({
           inlineData: {
@@ -1134,7 +1100,7 @@ ${clinicalPrompt}`;
 
       validDirectedZooms.forEach((z, idx) => {
         parts.push({
-          text: `RECORTE DIRIGIDO ${idx + 1} (${z.magnification} · ${z.modality} · ${z.projection}) — ${z.title} · Hitos: ${z.landmarksTargeted} · Activado por: ${z.triggerReason}`,
+          text: `RECORTE ${idx + 1} (${z.modality} · ${z.projection}) — ${z.title}: ${z.landmarksTargeted}`,
         });
         parts.push({
           inlineData: {
@@ -1144,7 +1110,7 @@ ${clinicalPrompt}`;
         });
       });
 
-      parts.push({ text: fullPrompt });
+      parts.push({ text: clinicalPrompt });
 
       try {
         const {
@@ -1203,26 +1169,37 @@ ${clinicalPrompt}`;
           parsed.alertas_criticas_seguridad,
           'Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes.'
         );
-        const evaluacionDispositivos = cleanField(
-          parsed.evaluacion_dispositivos,
-          CLINICAL_HUMILITY_PHRASE
-        );
 
-        // Deterministic reconciliation check: ensure no reported device is silently omitted
-        const combinedDevicesText = `${evaluacionDispositivos}\n${alertasSeguridad}`;
-        const missingDevices = reportedDevices.filter(
-          (spec) => !spec.matchPattern.test(combinedDevicesText)
-        );
-        if (missingDevices.length > 0) {
-          const missingBullets = missingDevices
-            .map(
-              (d) =>
-                `- **${d.label} — NO VISUALIZADO CON CERTEZA (VERIFICAR EN PACS):** Dispositivo reportado en antecedentes clínicos pero no distinguible con nitidez en la captura actual. Confirmar trayecto y posición distal en monitor PACS antes de modificar infusiones o fijación.`
-            )
-            .join('\n');
-          alertasSeguridad = /sin alertas cr[ií]ticas inmediatas/i.test(alertasSeguridad)
-            ? missingBullets
-            : `${alertasSeguridad}\n${missingBullets}`;
+        let evaluacionDispositivos: string;
+        if (!hasConsignedDevices) {
+          // Exact mandatory scope statement when no invasive devices (and no VMI/VAFO) were consigned
+          evaluacionDispositivos = NO_DEVICES_SCOPE_TEXT;
+        } else {
+          evaluacionDispositivos = cleanField(
+            parsed.evaluacion_dispositivos,
+            CLINICAL_HUMILITY_PHRASE
+          );
+
+          // Deterministic reconciliation check: ensure no consigned device is silently omitted
+          const combinedDevicesText = `${evaluacionDispositivos}\n${alertasSeguridad}`;
+          const missingDevices = reportedDevices.filter(
+            (spec) => !spec.matchPattern.test(combinedDevicesText)
+          );
+          if (missingDevices.length > 0) {
+            const missingBullets = missingDevices
+              .map(
+                (d) =>
+                  `- **${d.label} — NO VISUALIZADO CON CERTEZA (VERIFICAR EN PACS):** Dispositivo reportado en antecedentes clínicos pero no distinguible con nitidez en la captura actual. Confirmar trayecto y posición distal en monitor PACS antes de modificar infusiones o fijación.`
+              )
+              .join('\n');
+            alertasSeguridad = /sin alertas cr[ií]ticas inmediatas/i.test(alertasSeguridad)
+              ? missingBullets
+              : `${alertasSeguridad}\n${missingBullets}`;
+          }
+
+          if (!/Nota de alcance:/i.test(evaluacionDispositivos)) {
+            evaluacionDispositivos = `${evaluacionDispositivos}\n\n${CONSIGNED_DEVICES_SCOPE_NOTE}`;
+          }
         }
 
         const hallazgosToracicos = cleanField(

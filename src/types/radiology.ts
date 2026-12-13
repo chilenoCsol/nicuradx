@@ -61,6 +61,14 @@ export interface RadiographImage {
   isSample?: boolean;
 }
 
+export interface BasalDensityMetrics {
+  baseDerechaPromedio: number;
+  baseIzquierdaLateralPromedio: number;
+  diferenciaDerechaMenosIzquierda: number;
+  diferenciaAbsoluta: number;
+  interpretacionCuantitativa: string;
+}
+
 export interface ClinicalContext {
   pesoGramos: string;
   edadGestacionalSemanas: string;
@@ -68,6 +76,7 @@ export interface ClinicalContext {
   soporteRespiratorio: RespiratorySupport;
   dispositivosPresentes: DeviceChecklistKey[];
   otrosDispositivos?: string;
+  metricasBasales?: BasalDensityMetrics;
 }
 
 export interface VertebralCalibrationInfo {

@@ -409,7 +409,50 @@ export const SystematicReportView: React.FC<SystematicReportViewProps> = ({
               <h3 className="font-editorial text-[15px] font-bold text-[#1E3A5F] dark:text-[#8FB4DE]">
                 3. Evaluación de Dispositivos Invasivos
               </h3>
-              <MarkdownClinicalBlock content={report.evaluacion_dispositivos} />
+              {(() => {
+                const rawDevices = report.evaluacion_dispositivos || '';
+                const isNoDevicesNotice =
+                  /^No se consignaron elementos invasivos en la solicitud\./i.test(
+                    rawDevices.trim()
+                  );
+                if (isNoDevicesNotice) {
+                  return (
+                    <div
+                      role="note"
+                      className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/75 dark:bg-amber-950/25 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-200 leading-relaxed"
+                    >
+                      <Info className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <p>{rawDevices.trim()}</p>
+                    </div>
+                  );
+                }
+
+                const scopeMarkerIdx = rawDevices.search(/\n?\s*(?:\*\*)?Nota de alcance:/i);
+                const mainDeviceTable =
+                  scopeMarkerIdx !== -1 ? rawDevices.slice(0, scopeMarkerIdx).trim() : rawDevices;
+                const scopeNoteText =
+                  scopeMarkerIdx !== -1
+                    ? rawDevices
+                        .slice(scopeMarkerIdx)
+                        .replace(/\*\*/g, '')
+                        .trim()
+                    : '';
+
+                return (
+                  <div className="space-y-3">
+                    <MarkdownClinicalBlock content={mainDeviceTable} />
+                    {scopeNoteText && (
+                      <div
+                        role="note"
+                        className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/75 dark:bg-amber-950/25 px-3.5 py-2.5 flex items-start gap-2.5 text-xs text-amber-950 dark:text-amber-200 leading-relaxed"
+                      >
+                        <Info className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+                        <p>{scopeNoteText}</p>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </section>
 
             {/* 4. HALLAZGOS TORÁCICOS (CARDIOMEDIASTINO, PULMÓN Y PLEURA) */}

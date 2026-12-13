@@ -27,6 +27,7 @@ import {
   type SavedStudyRecord,
 } from './types/radiology';
 import {
+  generateDirectedLandmarkZooms,
   generateMultiExposureChannels,
   prepareStandardHighQualityProjection,
 } from './utils/multiExposure';
@@ -201,9 +202,11 @@ export function App() {
         );
         const hasLateral = Boolean(lateralImg);
 
-        // Prepare 4 AP multi-exposure channels + Lateral/secondary projections (JPEG 85%, max 1400px)
-        const [generatedChannels, preparedSecondary] = await Promise.all([
+        // Prepare 4 AP multi-exposure channels + basal density audit (1024px @ 0.80 JPEG),
+        // max 3 conditional directed zooms (640px @ 0.80 JPEG), and Lateral/secondary projections.
+        const [multiExposureResult, directedZooms, preparedSecondary] = await Promise.all([
           generateMultiExposureChannels(primaryAp.dataUrl),
+          generateDirectedLandmarkZooms(primaryAp.dataUrl, targetContext),
           Promise.all(
             secondaryImages.map(async (img) => {
               const processed = await prepareStandardHighQualityProjection(img.dataUrl);
@@ -221,8 +224,14 @@ export function App() {
           ),
         ]);
 
+        // Selective transmission (~70% lighter): ONLY AP Channel 1 (Standard) + Channel 2 (CLAHE + Unsharp)
+        // plus Lateral/secondary view if attached, while keeping all 4 channels available in the local UI pipeline.
+        const selectedApChannels = multiExposureResult.channels.filter(
+          (ch) => ch.channelNumber === 1 || ch.channelNumber === 2
+        );
+
         const preparedImages = [
-          ...generatedChannels.map((ch) => ({
+          ...selectedApChannels.map((ch) => ({
             base64Data: ch.base64Data,
             mimeType: ch.mimeType,
             width: ch.width,
@@ -238,14 +247,36 @@ export function App() {
           ...preparedSecondary,
         ];
 
+        const preparedDirectedZooms = directedZooms
+          .filter((z) => typeof z.base64Data === 'string' && z.base64Data.length >= 64)
+          .slice(0, 3)
+          .map((z) => ({
+            id: z.id,
+            title: z.title,
+            magnification: z.magnification,
+            modality: z.modality,
+            projection: z.projection,
+            triggerReason: z.triggerReason,
+            landmarksTargeted: z.landmarksTargeted,
+            cropBox: z.cropBox,
+            base64Data: z.base64Data!,
+            mimeType: 'image/jpeg',
+          }));
+
+        const enrichedContext: ClinicalContext = {
+          ...targetContext,
+          metricasBasales: multiExposureResult.metricasBasales,
+        };
+
         const response = await fetch('/api/analyze-radiograph', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             images: preparedImages,
+            directedZoomImages: preparedDirectedZooms,
             originalProjectionCount: targetImages.length,
             hasLateral,
-            context: targetContext,
+            context: enrichedContext,
           }),
         });
 

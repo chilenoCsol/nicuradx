@@ -1,5 +1,5 @@
 import React from 'react';
-import { Loader2, Stethoscope } from 'lucide-react';
+import { AlertCircle, Loader2, Stethoscope } from 'lucide-react';
 import {
   DEVICE_CHECKLIST_OPTIONS,
   RESPIRATORY_SUPPORT_OPTIONS,
@@ -170,6 +170,19 @@ export const ClinicalContextForm: React.FC<ClinicalContextFormProps> = ({
                 Limpiar ({selectedDevices.length})
               </button>
             )}
+          </div>
+
+          <div
+            role="note"
+            className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-2.5 flex items-start gap-2.5 text-[11.5px] leading-relaxed text-amber-950 dark:text-amber-200"
+          >
+            <AlertCircle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+            <p>
+              <strong className="font-semibold">Aviso de alcance y estabilidad:</strong> Consigna
+              todos los elementos invasivos presentes en el paciente. Para mantener la estabilidad
+              del sistema y optimizar el consumo de IA, los elementos invasivos no consignados en
+              esta solicitud no serán adecuadamente revisados ni contarán con recortes dirigidos.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

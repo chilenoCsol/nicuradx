@@ -1,11 +1,13 @@
 import type {
+  BasalDensityMetrics,
   ClinicalContext,
   DirectedLandmarkZoom,
   MultiExposureChannel,
 } from '../types/radiology';
 
-const MAX_WIDTH_PX = 1400;
-const JPEG_QUALITY = 0.85;
+const MAX_WIDTH_PX = 1024;
+const DIRECTED_ZOOM_MAX_PX = 640;
+const JPEG_QUALITY = 0.80;
 
 interface ChannelMeta {
   channelNumber: 1 | 2 | 3 | 4;
@@ -272,9 +274,89 @@ function grayscaleToDataUrl(gray: Uint8Array, width: number, height: number): st
   return canvas.toDataURL('image/jpeg', JPEG_QUALITY);
 }
 
+function computeMeanLuminanceInBox(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  xMinFrac: number,
+  xMaxFrac: number,
+  yMinFrac: number,
+  yMaxFrac: number
+): number {
+  const x0 = Math.max(0, Math.min(width - 1, Math.floor(width * xMinFrac)));
+  const x1 = Math.max(x0 + 1, Math.min(width, Math.ceil(width * xMaxFrac)));
+  const y0 = Math.max(0, Math.min(height - 1, Math.floor(height * yMinFrac)));
+  const y1 = Math.max(y0 + 1, Math.min(height, Math.ceil(height * yMaxFrac)));
+
+  let sum = 0;
+  let count = 0;
+  for (let y = y0; y < y1; y++) {
+    const row = y * width;
+    for (let x = x0; x < x1; x++) {
+      sum += gray[row + x];
+      count += 1;
+    }
+  }
+  return count > 0 ? Math.round((sum / count) * 10) / 10 : 0;
+}
+
+function computeBasalDensityAudit(
+  cleanGray: Uint8Array,
+  width: number,
+  height: number
+): BasalDensityMetrics {
+  // Anatomical RIGHT pulmonary base in AP view: x 15%..42%, y 42%..58%
+  const baseDerechaPromedio = computeMeanLuminanceInBox(
+    cleanGray,
+    width,
+    height,
+    0.15,
+    0.42,
+    0.42,
+    0.58
+  );
+  // Anatomical LEFT pulmonary base lateral to cardiac silhouette: x 68%..88%, y 42%..58%
+  const baseIzquierdaLateralPromedio = computeMeanLuminanceInBox(
+    cleanGray,
+    width,
+    height,
+    0.68,
+    0.88,
+    0.42,
+    0.58
+  );
+
+  const diferenciaDerechaMenosIzquierda =
+    Math.round((baseDerechaPromedio - baseIzquierdaLateralPromedio) * 10) / 10;
+  const diferenciaAbsoluta = Math.round(Math.abs(diferenciaDerechaMenosIzquierda) * 10) / 10;
+
+  let interpretacionCuantitativa =
+    'Densidad radiográfica relativamente simétrica entre base derecha y base izquierda lateral.';
+  if (diferenciaDerechaMenosIzquierda >= 18) {
+    interpretacionCuantitativa =
+      'Mayor radiopacidad cuantitativa en base pulmonar derecha respecto a base izquierda lateral (evaluar consolidación/atelectasia basal derecha o elevación hemidiafragmática).';
+  } else if (diferenciaDerechaMenosIzquierda <= -18) {
+    interpretacionCuantitativa =
+      'Mayor radiopacidad cuantitativa en base pulmonar izquierda lateral respecto a base derecha (evaluar opacidad basal/retrocardíaca izquierda o silueta cardíaca prominente).';
+  }
+
+  return {
+    baseDerechaPromedio,
+    baseIzquierdaLateralPromedio,
+    diferenciaDerechaMenosIzquierda,
+    diferenciaAbsoluta,
+    interpretacionCuantitativa,
+  };
+}
+
+export interface MultiExposureResult {
+  channels: MultiExposureChannel[];
+  metricasBasales: BasalDensityMetrics;
+}
+
 export async function generateMultiExposureChannels(
   sourceUrl: string
-): Promise<MultiExposureChannel[]> {
+): Promise<MultiExposureResult> {
   const img = await loadHtmlImage(sourceUrl);
   const { width, height } = computeTargetSize(
     img.naturalWidth || img.width,
@@ -299,12 +381,15 @@ export async function generateMultiExposureChannels(
   // Luminance extraction + LCD RGB De-Moiré
   const cleanGray = extractDeMoiredLuminance(basePixels, width, height);
 
+  // Numerical basal pulmonary radiodensity audit (0-255) on cleanGray
+  const metricasBasales = computeBasalDensityAudit(cleanGray, width, height);
+
   // Channel 2: True CLAHE + Unsharp Mask (reveals 1-2 Fr PICC, TET, CUV/CUA without highlight clipping)
   const claheDevices = applyClahe(cleanGray, width, height, 8, 8, 2.6);
   const ch2Gray = applyUnsharpMask(claheDevices, width, height, 0.85);
   const ch2DataUrl = grayscaleToDataUrl(ch2Gray, width, height);
 
-  // Channel 3: Radiographic Negative over CLAHE (carina, vertebral borders, catheter tips)
+  // Channel 3: Radiographic Negative over CLAHE (kept for local UI panel inspection)
   const claheNegBase = applyClahe(cleanGray, width, height, 8, 8, 2.2);
   const ch3Gray = new Uint8Array(claheNegBase.length);
   for (let i = 0; i < claheNegBase.length; i++) {
@@ -313,7 +398,7 @@ export async function generateMultiExposureChannels(
   }
   const ch3DataUrl = grayscaleToDataUrl(ch3Gray, width, height);
 
-  // Channel 4: Parenchymal Window (De-Moiréd soft contrast + elevated brightness for subtle opacities)
+  // Channel 4: Parenchymal Window (kept for local UI panel inspection)
   const ch4Gray = new Uint8Array(cleanGray.length);
   for (let i = 0; i < cleanGray.length; i++) {
     const val = ((cleanGray[i] - 128) * 0.78 + 128) * 1.22;
@@ -323,7 +408,7 @@ export async function generateMultiExposureChannels(
 
   const dataUrls = [ch1DataUrl, ch2DataUrl, ch3DataUrl, ch4DataUrl];
 
-  return CHANNEL_METAS.map((meta, idx) => ({
+  const channels = CHANNEL_METAS.map((meta, idx) => ({
     ...meta,
     dataUrl: dataUrls[idx],
     base64Data: extractBase64FromDataUrl(dataUrls[idx]),
@@ -331,6 +416,8 @@ export async function generateMultiExposureChannels(
     width,
     height,
   }));
+
+  return { channels, metricasBasales };
 }
 
 export async function prepareStandardHighQualityProjection(sourceUrl: string): Promise<{
@@ -382,140 +469,78 @@ interface LandmarkTileBlueprint {
   cropBox: [number, number, number, number];
 }
 
-function buildDirectedTilePlan(
-  context: ClinicalContext,
-  hasLateral: boolean
-): LandmarkTileBlueprint[] {
+function buildDirectedTilePlan(context: ClinicalContext): LandmarkTileBlueprint[] {
   const checked = new Set(context.dispositivosPresentes ?? []);
   const support = context.soporteRespiratorio || 'Sin apoyo';
   const hasInvasiveVent =
     checked.has('tet') || support === 'VMI' || support === 'VAFO';
-  const hasNonInvasiveVent =
-    support === 'CPAP' ||
-    support === 'VNI' ||
-    support === 'Cánula nasal de alto flujo' ||
-    support === 'Cánula nasal de bajo flujo';
-  const hasLowerVascular =
-    checked.has('picc') || checked.has('cau') || checked.has('cvu') || checked.has('prisma');
-  const hasUpperVascular =
+  const hasVascularAccess =
+    checked.has('picc') ||
+    checked.has('cvu') ||
+    checked.has('cau') ||
     checked.has('cvc_arrow') ||
     checked.has('cvc_broviac') ||
     checked.has('ecmo') ||
-    checked.has('cvu') ||
-    checked.has('picc');
-  const hasPleuralDrain = checked.has('drenaje_pleural');
-  const hasGastricTube = checked.has('sonda_gastrica');
+    checked.has('prisma');
 
   const plan: LandmarkTileBlueprint[] = [];
 
-  // 1. Airway / TET / Carina (2x macro + 4x micro Negative)
+  // 1. Always: Pulmonary Bases & Hemidiaphragms in Parenchyma window (low contrast / high brightness)
+  plan.push({
+    id: 'roi-bases-parenquima',
+    title: 'Bases Pulmonares y Hemidiafragmas',
+    magnification: '2×',
+    modality: 'Parénquima',
+    projection: 'AP',
+    triggerReason: 'Evaluación parenquimatosa basal y retrocardíaca',
+    landmarksTargeted:
+      'Base pulmonar derecha, área retrocardíaca izquierda, hemidiafragmas y ángulos costo/cardiofrénicos.',
+    cropBox: [260, 120, 620, 880],
+  });
+
+  // 2. Only if VMI, VAFO or TET: Airway, TET & Carina (T1-T4) in Negative modality
   if (hasInvasiveVent) {
     plan.push({
-      id: 'roi-tet-carina-4x',
+      id: 'roi-tet-carina-negativo',
       title: 'Vía Aérea, TET y Carina (T1–T4)',
       magnification: '4×',
       modality: 'Negativo',
       projection: 'AP',
-      triggerReason: checked.has('tet') ? `TET + ${support}` : `Apoyo ${support}`,
+      triggerReason: checked.has('tet') ? `TET + ${support}` : `Soporte ${support}`,
       landmarksTargeted:
-        '1ª–4ª costilla posterior (T1–T4), doble pared del TET y bifurcación traqueal (carina, margen > 0,5 cm).',
+        'Arcos costales posteriores 1–4 (T1–T4), doble pared de TET y bifurcación carinal (>0,5 cm).',
       cropBox: [140, 320, 440, 680],
     });
   }
 
-  // 2. Central Thoracic Vascular / Cavoatrial Junction (T5–T10)
-  if (hasUpperVascular) {
+  // 3. Only if any vascular access consigned: Central & Lumbar Vascular Axis (T8-L5) in CLAHE
+  if (hasVascularAccess) {
+    const vascularLabels = [
+      checked.has('picc') ? 'PICC' : null,
+      checked.has('cvu') ? 'CVU' : null,
+      checked.has('cau') ? 'CAU' : null,
+      checked.has('cvc_arrow') ? 'Arrow' : null,
+      checked.has('cvc_broviac') ? 'Broviac' : null,
+      checked.has('ecmo') ? 'ECMO' : null,
+      checked.has('prisma') ? 'PRISMA' : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
     plan.push({
-      id: 'roi-cavoatrial-2x',
-      title: 'Eje Vascular Central y Unión Cavoatrial (T5–T10)',
+      id: 'roi-eje-vascular-clahe',
+      title: 'Eje Vascular Central y Lumbar (T8–L5)',
       magnification: '2×',
       modality: 'CLAHE',
       projection: 'AP',
-      triggerReason: [
-        checked.has('cvu') ? 'CVU' : null,
-        checked.has('picc') ? 'PICC' : null,
-        checked.has('cvc_arrow') ? 'Arrow' : null,
-        checked.has('cvc_broviac') ? 'Broviac' : null,
-        checked.has('ecmo') ? 'ECMO' : null,
-      ]
-        .filter(Boolean)
-        .join(' · '),
+      triggerReason: vascularLabels,
       landmarksTargeted:
-        'Clavículas, VCS, silueta auricular derecha, cúpula hemidiafragmática derecha (T8–T9) y silueta hepática.',
-      cropBox: [180, 220, 620, 780],
+        'Unión cavoatrial (T8–T9), VCI/aorta abdominal, 12ª costilla (T12) y cuerpos lumbares L1–L5.',
+      cropBox: [320, 260, 900, 740],
     });
   }
 
-  // 3. Abdomino-Lumbar Axis / 12th Rib (T12) / Lumbar IVC & Umbilical Vessels (4x micro)
-  if (hasLowerVascular) {
-    plan.push({
-      id: 'roi-lumbar-vci-4x',
-      title: 'Columna Lumbar (T12–L5) y Trayecto VCI / Umbilical',
-      magnification: '4×',
-      modality: 'CLAHE',
-      projection: 'AP',
-      triggerReason: [
-        checked.has('picc') ? 'PICC inferior' : null,
-        checked.has('cau') ? 'CAU' : null,
-        checked.has('cvu') ? 'CVU' : null,
-        checked.has('prisma') ? 'PRISMA' : null,
-      ]
-        .filter(Boolean)
-        .join(' · '),
-      landmarksTargeted:
-        '12ª costilla (T12), cuerpos lumbares L1–L5, separación SOG vs catéter ascendente fino y nivel exacto de punta.',
-      cropBox: [480, 310, 920, 700],
-    });
-  }
-
-  // 4. Pulmonary Bases, Hemidiaphragms & Pleural Angles (Always included; tuned to ventilation / pleural drain)
-  plan.push({
-    id: 'roi-bases-parenquima-2x',
-    title: hasPleuralDrain
-      ? 'Campos Pulmonares, Pleura y Drenaje Torácico'
-      : 'Bases Pulmonares, Hemidiafragmas y Ángulos Cardiofrénicos',
-    magnification: '2×',
-    modality: 'Parénquima',
-    projection: 'AP',
-    triggerReason: hasPleuralDrain
-      ? 'Drenaje pleural + Parénquima'
-      : hasInvasiveVent || hasNonInvasiveVent
-        ? `Ventilación (${support})`
-        : 'Escaneo basal dirigido',
-    landmarksTargeted:
-      'Simetría de hemidiafragmas, borde cardíaco derecho (D), ángulos costofrénicos, conteo EIC y escapes aéreos.',
-    cropBox: [220, 120, 600, 880],
-  });
-
-  // 5. Lateral Spine Sign & Retrocardiac / Depth Axis (4x micro when Lateral is uploaded)
-  if (hasLateral) {
-    plan.push({
-      id: 'roi-lateral-retrocardiaco-4x',
-      title: 'Espacio Retrocardíaco y Signo de la Columna (Lateral)',
-      magnification: '4×',
-      modality: 'CLAHE',
-      projection: 'Lateral',
-      triggerReason: 'Proyección Lateral adjunta',
-      landmarksTargeted:
-        'Gradiente vertebral T5–T7 vs T10–T12 (Signo de la Columna), ocupación retrocardíaca y profundidad AP de catéteres.',
-      cropBox: [260, 120, 820, 760],
-    });
-  } else if (hasGastricTube) {
-    // 5b. Gastric Tube & GE Junction if no Lateral was uploaded
-    plan.push({
-      id: 'roi-sog-abdomen-2x',
-      title: 'Unión Gastroesofágica, Cámara Gástrica y Asas',
-      magnification: '2×',
-      modality: 'CLAHE',
-      projection: 'AP',
-      triggerReason: 'Sonda gástrica (SOG/SNG)',
-      landmarksTargeted:
-        'Cruce diafragmático esofágico, punta y orificios de SOG en fondo gástrico y patrón de pared intestinal.',
-      cropBox: [420, 340, 840, 920],
-    });
-  }
-
-  return plan.slice(0, 6);
+  return plan.slice(0, 3);
 }
 
 async function renderCroppedLandmarkTile(
@@ -531,11 +556,11 @@ async function renderCroppedLandmarkTile(
   const sw = Math.max(32, Math.min(natW - sx, Math.round(((xMaxN - xMinN) / 1000) * natW)));
   const sh = Math.max(32, Math.min(natH - sy, Math.round(((yMaxN - yMinN) / 1000) * natH)));
 
-  // Normalize tile output to crisp high-magnification resolution (min 720px on longest side, max 1200px)
-  const targetMax = blueprint.magnification === '4×' ? 1100 : 1000;
-  const scale = Math.min(2.5, Math.max(1, targetMax / Math.max(sw, sh)));
-  const outW = Math.min(1200, Math.max(320, Math.round(sw * scale)));
-  const outH = Math.min(1200, Math.max(320, Math.round(sh * scale)));
+  // Cap directed zoom tile to 640px max on longest side (JPEG 0.80) for ~70% token & payload reduction
+  const longestSide = Math.max(sw, sh);
+  const scale = Math.min(1.8, DIRECTED_ZOOM_MAX_PX / longestSide);
+  const outW = Math.min(DIRECTED_ZOOM_MAX_PX, Math.max(240, Math.round(sw * scale)));
+  const outH = Math.min(DIRECTED_ZOOM_MAX_PX, Math.max(240, Math.round(sh * scale)));
 
   const canvas = document.createElement('canvas');
   canvas.width = outW;
@@ -593,19 +618,15 @@ async function renderCroppedLandmarkTile(
 
 export async function generateDirectedLandmarkZooms(
   apSourceUrl: string,
-  context: ClinicalContext,
-  lateralSourceUrl?: string
+  context: ClinicalContext
 ): Promise<DirectedLandmarkZoom[]> {
-  const plan = buildDirectedTilePlan(context, Boolean(lateralSourceUrl));
+  const plan = buildDirectedTilePlan(context);
   if (plan.length === 0) return [];
 
   const apImg = await loadHtmlImage(apSourceUrl);
-  const lateralImg = lateralSourceUrl ? await loadHtmlImage(lateralSourceUrl) : null;
-
   const tiles: DirectedLandmarkZoom[] = [];
   for (const blueprint of plan) {
-    const targetImg = blueprint.projection === 'Lateral' && lateralImg ? lateralImg : apImg;
-    tiles.push(await renderCroppedLandmarkTile(targetImg, blueprint));
+    tiles.push(await renderCroppedLandmarkTile(apImg, blueprint));
   }
   return tiles;
 }
