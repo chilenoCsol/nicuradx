@@ -1367,11 +1367,16 @@ export async function prepareMicroPhaseAssets(
     lumbarUmbilicalCrop = encodeApiGrayscaleCanvas(sharpened, width, height, box, 'AP');
   }
 
-  // PHASE 5 (Conditional: Sonda gástrica, Drenaje pleural, Otros): y 25%..85%, x 10%..90% in CLAHE
+  // PHASE 5 (Conditional: Sonda gástrica, Drenaje pleural, Otros):
+  // Continuous vertical crop from neck/thoracic inlet to abdomen (y 6%..90%, x 15%..88%, 896px) in CLAHE when SOG/SNG is marked
   let tubesDrainCrop: MicroPhaseImageAsset | undefined;
   if (needPhase5TubesDrain) {
-    const box: [number, number, number, number] = [250, 100, 850, 900];
-    const { cleanGray, width, height } = extractCropLuminance(apImg, box, 800);
+    const hasGastricTube = checked.has('sonda_gastrica');
+    const box: [number, number, number, number] = hasGastricTube
+      ? [60, 150, 900, 880]
+      : [250, 100, 850, 900];
+    const targetMaxPx = hasGastricTube ? 896 : 800;
+    const { cleanGray, width, height } = extractCropLuminance(apImg, box, targetMaxPx);
     const clahe = applyClahe(cleanGray, width, height, 8, 8, 2.6);
     const sharpened = applyUnsharpMask(clahe, width, height, 0.7);
     tubesDrainCrop = encodeApiGrayscaleCanvas(sharpened, width, height, box, 'AP');

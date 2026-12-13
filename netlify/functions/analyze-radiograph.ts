@@ -57,12 +57,14 @@ const PHASE2_AIRWAY_SCHEMA = {
 const PHASE3_CLAVICLE_VCS_SCHEMA = {
   type: Type.OBJECT,
   properties: {
+    picc_upper_detected: { type: Type.STRING },
     inspeccion_lado_derecho_y_izquierdo: { type: Type.STRING },
     hallazgos_vasculares_superiores: { type: Type.STRING },
     alertas_vasculares_superiores: { type: Type.STRING },
     anotaciones_json: { type: Type.STRING },
   },
   required: [
+    'picc_upper_detected',
     'inspeccion_lado_derecho_y_izquierdo',
     'hallazgos_vasculares_superiores',
     'alertas_vasculares_superiores',
@@ -73,12 +75,14 @@ const PHASE3_CLAVICLE_VCS_SCHEMA = {
 const PHASE4_LUMBAR_UMBILICAL_SCHEMA = {
   type: Type.OBJECT,
   properties: {
+    lower_catheter_detected: { type: Type.STRING },
     continuidad_trayectos_y_lateralidad: { type: Type.STRING },
     hallazgos_lumbares_umbilicales: { type: Type.STRING },
     alertas_lumbares_umbilicales: { type: Type.STRING },
     anotaciones_json: { type: Type.STRING },
   },
   required: [
+    'lower_catheter_detected',
     'continuidad_trayectos_y_lateralidad',
     'hallazgos_lumbares_umbilicales',
     'alertas_lumbares_umbilicales',
@@ -89,11 +93,13 @@ const PHASE4_LUMBAR_UMBILICAL_SCHEMA = {
 const PHASE5_TUBES_DRAIN_SCHEMA = {
   type: Type.OBJECT,
   properties: {
+    sogPathSummary: { type: Type.STRING },
     hallazgos_sondas_y_drenajes: { type: Type.STRING },
     alertas_sondas_y_drenajes: { type: Type.STRING },
     anotaciones_json: { type: Type.STRING },
   },
   required: [
+    'sogPathSummary',
     'hallazgos_sondas_y_drenajes',
     'alertas_sondas_y_drenajes',
     'anotaciones_json',
@@ -181,23 +187,26 @@ REGLAS ESTRICTAS:
 const SYS_PHASE3_CLAVICLE_VCS = `Eres Radiólogo Neonatal experto en accesos venosos centrales superiores (PICC/CPC superior, CVC Arrow, Broviac, ECMO).
 REGLAS ESTRICTAS:
 1. Inspecciona EXPLÍCITAMENTE ambos lados usando la regla impresa: lado DERECHO del paciente = DER (X<500); lado IZQUIERDO del paciente = IZQ (X>500).
-2. Sigue el filamento radiopaco fino (1–2 Fr) a través de clavículas, venas subclavias/braquiocefálicas y vena cava superior (VCS).
+2. Sigue el filamento radiopaco fino (1–2 Fr) a través de clavículas, venas subclavias/braquiocefálicas y vena cava superior (VCS). No confundas una sonda esofágica (SOG) en línea media con un catéter vascular.
 3. Indica OBLIGATORIAMENTE el lado de ingreso (DER o IZQ) y exactamente en qué tercio clavicular (tercio lateral/anterior, tercio medio o tercio interno) o nivel de VCS/unión cavoatrial (T3–T5 óptimo; ≥T6 intracardíaco alerta) termina la punta distal.
-4. Clasifica como [ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO EN ACCESO SUPERIOR] (si es PICC y pudiera ser de extremidad inferior).`;
+4. En "picc_upper_detected", devuelve EXACTAMENTE "true" si identificas un catéter PICC/CPC ingresando por extremidad superior, cuello, región clavicular, subclavia o VCS; devuelve EXACTAMENTE "false" si NO existe ningún PICC en acceso superior.
+5. Clasifica como [ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO EN ACCESO SUPERIOR] (si es PICC y pudiera ser de extremidad inferior).`;
 
 const SYS_PHASE4_LUMBAR_UMBILICAL = `Eres Radiólogo Neonatal experto en catéteres umbilicales (CVU, CAU), PICC de extremidad inferior y PRISMA.
-REGLAS ESTRICTAS:
-1. LATERALIDAD INFALIBLE: X<500 = DER (Paciente: hígado, VCI, extremidad inferior derecha); X>500 = IZQ (Paciente: cámara gástrica, aorta, extremidad inferior izquierda). JAMÁS informes una línea en X>500 como extremidad inferior derecha (EID).
-2. VERIFICA CONTINUIDAD REAL del trayecto desde el punto de entrada antes de identificar un catéter.
-3. DISTINGUE CLARAMENTE la sonda gástrica (calibre grueso 5–8 Fr que cruza diafragma y se curva a la cámara gástrica en X>500) de los catéteres vasculares finos:
-   - PICC inferior (1–2 Fr): asciende recto por borde derecho vertebral (VCI, X<500). Óptimo T8–T10; si termina en L1–L5/ilíaca es [SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA].
-   - CVU: asciende por proyección hepática derecha/ductus venoso hasta unión cavoatrial (T8–T9 óptimo; alerta intrahepático/portal o aurícula derecha).
+REGLAS ANATÓMICAS OBLIGATORIAS ANTI-CONFUSIÓN:
+1. PRINCIPIO DE EXCLUSIÓN ("1 LÍNEA RADIOPACA = 1 DISPOSITIVO"): La línea radiopaca descrita en sogPathSummary ya fue confirmada como Sonda Orogástrica (SOG). Está PROHIBIDO volver a reportar ningún segmento de esa línea (especialmente a nivel de T9–L1) como PICC inferior, CVU o CAU.
+2. REGLA DE LA VENA CAVA INFERIOR (VCI): Todo PICC de extremidad inferior (tanto derecha como izquierda) drena hacia la VCI a la DERECHA de la columna vertebral (X < 500) y DEBE verse ascendiendo de forma continua desde la pelvis (Y > 750). Jamás existe un PICC inferior en T10 sobre el lado izquierdo (X > 500).
+3. DIFERENCIACIÓN SOG VS. VASCULAR: Una línea que baja desde el tórax superior (Y < 450) cerca de la línea media y cruza el diafragma en T10–T11 curvándose hacia la cámara gástrica (X > 500) es EXCLUSIVAMENTE una SOG/SNG, nunca un catéter vascular. Si no existe un segundo punto de entrada distinto desde pelvis (Y > 750) u ombligo, reporta "lower_catheter_detected": "false" y [NO VISUALIZADO EN EJE LUMBAR].
+4. LATERALIDAD INFALIBLE: X<500 = DER (Paciente: hígado, VCI, EID); X>500 = IZQ (Paciente: cámara gástrica, aorta, EII). JAMÁS informes una línea en X>500 como EID ni como PICC en VCI.
+   - PICC inferior (1–2 Fr): asciende desde pelvis (Y>750) por VCI derecha (X<500). Óptimo T8–T10; si termina en L1–L5/ilíaca es [SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA].
+   - CVU: asciende desde ombligo por proyección hepática derecha/ductus venoso hasta unión cavoatrial (T8–T9 óptimo; alerta intrahepático/portal o aurícula derecha).
    - CAU: desciende a pelvis (bucle ilíaco) y sube por aorta izquierda (X>500). Óptimo T6–T9 o L3–L4; [MALPOSICIONADA - ALERTA] entre T10 y L2.`;
 
-const SYS_PHASE5_TUBES_DRAIN = `Eres Radiólogo Neonatal experto en sondas enterales y drenajes torácicos. Usa la regla impresa: DER (Paciente) = X<500, IZQ (Paciente) = X>500.
-Evalúa SOLO los dispositivos solicitados (SOG/SNG, drenaje pleural u otros):
-- SOG/SNG: calibre 5–8 Fr, descenso esofágico medial, cruce diafragmático y curvatura hacia cámara gástrica (X>500); confirma punta y muesca proximal intragástricas ([ÓPTIMA]) vs esófago distal/transpilórica ([MALPOSICIONADA - ALERTA]).
-- Drenaje pleural: hemitórax (DER/IZQ), trayecto, posición de punta/orificios y acodamientos.`;
+const SYS_PHASE5_TUBES_DRAIN = `Eres Radiólogo Neonatal experto en sondas enterales y drenajes torácicos. Usa la regla impresa: DER (Paciente) = X<500, IZQ (Paciente) = X>500, y marcas Y10..Y90.
+PRINCIPIO DE EXCLUSIÓN ("1 LÍNEA RADIOPACA = 1 DISPOSITIVO"):
+- Evalúa la continuidad ininterrumpida de la SOG/SNG desde el estrecho torácico/esófago superior (Y<300), su cruce diafragmático (T10–T11) hasta su curvatura y punta/muesca proximal en cámara gástrica (X>500).
+- Entrega OBLIGATORIAMENTE en "sogPathSummary" las coordenadas aproximadas (X, Y en escala 0..1000) del trayecto completo de la SOG (entrada esofágica superior, cruce T10–T11 y punta gástrica) para bloquear su doble conteo como catéter abdominal en lecturas posteriores.
+- Drenaje pleural (si fue consignado): hemitórax (DER/IZQ), trayecto, posición de punta/orificios y acodamientos.`;
 
 const SYS_PHASE6_PARENCHYMA = `Eres Radiólogo Neonatal senior. Evalúa ÚNICAMENTE anatomía tisular (NO evalúes catéteres ni TET): cardiomediastino/ICT (≤0,60 en AP), timo, parénquima pulmonar lóbulo por lóbulo, pleura/fugas aéreas, abdomen y marco óseo.
 LATERALIDAD: DER (Paciente) = X<500; IZQ (Paciente) = X>500. Contrasta base pulmonar derecha frente a base izquierda lateral al borde cardíaco (NO confundas el corazón izquierdo con consolidación izquierda). Destaca activamente opacidades/condensaciones/atelectasias basales derechas o retrocardíacas, derrames y fugas aéreas. Nunca uses "se descarta..." ni "normal sin alteraciones".`;
@@ -207,9 +216,13 @@ const SYS_PHASE7_LATERAL = `Eres Radiólogo Neonatal senior. Evalúa esta proyec
 const SYS_PHASE8_SYNTHESIS = `Eres Médico Radiólogo Pediátrico y Neonatal Senior de UPC Neonatal. Integras los hallazgos estructurados de las micro-evaluaciones previas y los antecedentes clínicos en el dictamen médico formal definitivo en español.
 REGLAS ABSOLUTAS:
 1. LATERALIDAD ESTRICTA: DER (Paciente) = X<500; IZQ (Paciente) = X>500. Coherencia anatómica total entre todas las secciones.
-2. CERO JERGA TÉCNICA/SOFTWARE: JAMÁS menciones micro-fases, fases, recortes, filtros, CLAHE, Top-Hat, negativo, reglas superpuestas, marcas Y10..Y90, luminancia, canvas, píxeles, IA ni modelos. Redacta 100% como informe radiológico médico tradicional.
+2. CERO JERGA TÉCNICA/SOFTWARE: JAMÁS menciones micro-fases, fases, recortes, filtros, CLAHE, Top-Hat, negativo, reglas superpuestas, marcas Y10..Y90, sogPathSummary, piccUpperDetected, lowerCatheterDetected, luminancia, canvas, píxeles, IA ni modelos. Redacta 100% como informe radiológico médico tradicional.
 3. CAUTELA DIAGNÓSTICA: Jamás uses "se descarta patología" ni "normal sin alteraciones"; ante ausencia de signos evidentes escribe "Sin hallazgos francos en esta captura; correlacionar con clínica y monitor PACS".
-4. RECONCILIACIÓN DE DISPOSITIVOS: Documenta ÚNICAMENTE los dispositivos consignados en la solicitud (más TET si VMI/VAFO). Si el TET está alto (C7–T1), conserva la alerta [ALTO - RIESGO DE EXTUBACIÓN]. Si un PICC fue localizado en acceso superior o inferior, consolida su posición exacta sin duplicarlo ni contradecirlo. Si un dispositivo consignado no se vio con certeza en ninguna zona, declara [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS].
+4. PRINCIPIO DE EXCLUSIÓN ("1 LÍNEA = 1 DISPOSITIVO") Y RECONCILIACIÓN DE CANTIDAD:
+   - Documenta ÚNICAMENTE los dispositivos consignados en la solicitud (más TET si VMI/VAFO).
+   - JAMÁS dupliques el trayecto de la SOG/SNG (especialmente su cruce diafragmático en T9–T11) como un catéter vascular inferior (PICC/CVU/CAU).
+   - Si el clínico marcó una sola casilla de PICC / Epicutáneo y ya existe un PICC superior detectado, NO reportes un segundo PICC inferior salvo que exista evidencia inequívoca de dos catéteres con puntos de entrada independientes (uno superior y otro ascendiendo desde pelvis en VCI derecha).
+   - Si el TET está alto (C7–T1), conserva la alerta [ALTO - RIESGO DE EXTUBACIÓN]. Si un dispositivo consignado no se vio con certeza en ninguna zona, declara [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS].
 5. COHERENCIA CRÍTICA: Todo dispositivo malposicionado/alto/subóptimo y TODA opacidad/consolidación/atelectasia/neumonía focal, derrame o fuga aérea de la sección 4 DEBE aparecer en alertas_criticas_seguridad y en anotaciones_criticas_json.`;
 
 // ============================================================================
@@ -1115,11 +1128,48 @@ function getPriorFindings(
   return body.priorFindings ?? body.phaseResults ?? {};
 }
 
-function getVertebralMapSummary(body: MicroPhaseRequestBody): string {
+function getPriorPhaseBlock(
+  body: MicroPhaseRequestBody,
+  phaseKey: string,
+  aliasKey?: string
+): Record<string, unknown> | undefined {
   const pr = getPriorFindings(body);
-  const p1 = pr.phase1 as Record<string, unknown> | undefined;
+  const direct = pr[phaseKey];
+  if (direct && typeof direct === 'object') return direct;
+  if (aliasKey) {
+    const alias = pr[aliasKey];
+    if (alias && typeof alias === 'object') return alias;
+  }
+  return undefined;
+}
+
+function getVertebralMapSummary(body: MicroPhaseRequestBody): string {
+  const p1 = getPriorPhaseBlock(body, 'phase1', 'calib');
   const map = typeof p1?.mapa_vertebral_y === 'string' ? p1.mapa_vertebral_y.trim() : '';
   return map || 'Usar marcas Y10..Y90 en la imagen (1ª costilla/clavículas mediales=T1, carina=T4, diafragma=T8–T9, T12, L1–L5).';
+}
+
+function getSogPathSummary(body: MicroPhaseRequestBody): string {
+  const p5 = getPriorPhaseBlock(body, 'phase5', 'tubes_drains');
+  const summary = typeof p5?.sogPathSummary === 'string' ? p5.sogPathSummary.trim() : '';
+  if (summary) return summary;
+  const fallback =
+    typeof p5?.hallazgos_sondas_y_drenajes === 'string' ? p5.hallazgos_sondas_y_drenajes.trim() : '';
+  return fallback;
+}
+
+function parseExplicitBooleanFlag(raw: unknown): boolean | null {
+  if (typeof raw === 'boolean') return raw;
+  const normalized = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (normalized === 'true' || normalized === 'si' || normalized === 'sí' || normalized === '1') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === 'no' || normalized === '0') {
+    return false;
+  }
+  return null;
 }
 
 // ============================================================================
@@ -1255,16 +1305,23 @@ async function handlePhase3(
     .filter(Boolean)
     .join(', ');
 
+  const sogSummary = getSogPathSummary(body);
+  const sogBlock = sogSummary
+    ? `SOG/SNG YA CONFIRMADA (PRINCIPIO DE EXCLUSIÓN — NO REPORTAR COMO CATÉTER VASCULAR): ${sogSummary}`
+    : '';
+
   const box = resolved.cropBox ?? [40, 60, 580, 940];
   const prompt = `MICRO-FASE 3 · CLAVÍCULAS Y VCS (RECUADRO GLOBAL AP [${box.join(',')}])
 Dispositivos consignados a rastrear: ${targets || 'Acceso vascular superior'}.
 Mapa vertebral previo: ${getVertebralMapSummary(body)}
+${sogBlock}
 Inspecciona EXPLÍCITAMENTE lado DER (X<500) y lado IZQ (X>500). Reporta en qué tercio clavicular (lateral/anterior, medio o interno) o nivel vertebral de VCS/aurícula derecha se ubica la punta.
-Devuelve JSON plano (4 claves STRING):
-1. "inspeccion_lado_derecho_y_izquierdo": Lectura separada de región supraclavicular/clavicular/subclavia DERECHA (X<500) e IZQUIERDA (X>500).
-2. "hallazgos_vasculares_superiores": Trayecto, lado de entrada, tercio clavicular o nivel vertebral exacto de la punta y clasificación ([ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO EN ACCESO SUPERIOR]).
-3. "alertas_vasculares_superiores": Viñetas de malposición/subóptimo o "Sin alertas en accesos vasculares superiores."
-4. "anotaciones_json": JSON Array global 0..1000 para puntas subóptimas/críticas: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
+Devuelve JSON plano (5 claves STRING):
+1. "picc_upper_detected": EXACTAMENTE "true" si identificas un PICC/CPC real ingresando por extremidad superior/clavícula/subclavia/VCS; EXACTAMENTE "false" si NO existe ningún PICC en extremidad superior ni clavículas.
+2. "inspeccion_lado_derecho_y_izquierdo": Lectura separada de región supraclavicular/clavicular/subclavia DERECHA (X<500) e IZQUIERDA (X>500).
+3. "hallazgos_vasculares_superiores": Trayecto, lado de entrada, tercio clavicular o nivel vertebral exacto de la punta y clasificación ([ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO EN ACCESO SUPERIOR]).
+4. "alertas_vasculares_superiores": Viñetas de malposición/subóptimo o "Sin alertas en accesos vasculares superiores."
+5. "anotaciones_json": JSON Array global 0..1000 para puntas subóptimas/críticas: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
 
   const { parsed, modelId, modelUsed } = await generateWithModelCascade({
     ai,
@@ -1275,15 +1332,30 @@ Devuelve JSON plano (4 claves STRING):
     responseSchema: PHASE3_CLAVICLE_VCS_SCHEMA,
   });
 
+  const hallazgosSuperiores = String(parsed.hallazgos_vasculares_superiores ?? '').trim();
+  const inspeccionBilateral = String(parsed.inspeccion_lado_derecho_y_izquierdo ?? '').trim();
+  const explicitFlag = parseExplicitBooleanFlag(parsed.picc_upper_detected);
+  const notSeenInUpper =
+    /NO\s+VISUALIZADO\s+EN\s+ACCESO\s+SUPERIOR|no\s+se\s+(visualiza|identifica|observa)\s+(ning[uú]n\s+)?(picc|cpc|cat[eé]ter\s+percut)/i.test(
+      hallazgosSuperiores
+    );
+  const piccUpperDetected =
+    explicitFlag !== null
+      ? explicitFlag && !notSeenInUpper
+      : checked.has('picc') &&
+        !notSeenInUpper &&
+        /\b(picc|cpc|clav[ií]cula|subclavia|vcs|braquiocef[aá]lic)/i.test(
+          `${inspeccionBilateral} ${hallazgosSuperiores}`
+        );
+
   return {
     statusCode: 200,
     payload: {
       phase: 3,
       phaseResult: {
-        inspeccion_lado_derecho_y_izquierdo: String(
-          parsed.inspeccion_lado_derecho_y_izquierdo ?? ''
-        ).trim(),
-        hallazgos_vasculares_superiores: String(parsed.hallazgos_vasculares_superiores ?? '').trim(),
+        piccUpperDetected,
+        inspeccion_lado_derecho_y_izquierdo: inspeccionBilateral,
+        hallazgos_vasculares_superiores: hallazgosSuperiores,
         alertas_vasculares_superiores:
           String(parsed.alertas_vasculares_superiores ?? '').trim() ||
           'Sin alertas en accesos vasculares superiores.',
@@ -1299,7 +1371,7 @@ Devuelve JSON plano (4 claves STRING):
   };
 }
 
-// PHASE 4 (Conditional: CVU, CAU, PICC, PRISMA): Lumbar & Umbilical Axis
+// PHASE 4 (Conditional: CVU, CAU, PRISMA, OR PICC when clavicle_vcs reported piccUpperDetected: false): Lumbar & Umbilical Axis
 async function handlePhase4(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
@@ -1314,25 +1386,46 @@ async function handlePhase4(
 
   const ctx = body.context ?? {};
   const checked = new Set(ctx.dispositivosPresentes ?? []);
+  const p3 = getPriorPhaseBlock(body, 'phase3', 'clavicle_vcs');
+  const upperPiccAlreadyDetected = p3?.piccUpperDetected === true;
+
   const targets = [
     checked.has('cvu') ? 'CVU' : null,
     checked.has('cau') ? 'CAU' : null,
-    checked.has('picc') ? 'PICC/CPC (evaluar acceso inferior)' : null,
+    checked.has('picc') && !upperPiccAlreadyDetected
+      ? 'PICC/CPC (evaluar acceso inferior exclusivamente en VCI derecha X<500 ascendiendo desde pelvis Y>750)'
+      : null,
     checked.has('prisma') ? 'PRISMA' : null,
   ]
     .filter(Boolean)
     .join(', ');
 
+  const sogSummary = getSogPathSummary(body);
+  const sogExclusionBlock = sogSummary
+    ? `sogPathSummary PREVIO (BLOQUEO OBLIGATORIO — PRINCIPIO DE EXCLUSIÓN "1 LÍNEA RADIOPACA = 1 DISPOSITIVO"):
+"${sogSummary}"
+La línea radiopaca descrita en sogPathSummary ya fue confirmada como Sonda Orogástrica (SOG). Está PROHIBIDO volver a reportar ningún segmento de esa línea (especialmente a nivel de T9–L1) como PICC inferior, CVU o CAU.`
+    : `PRINCIPIO DE EXCLUSIÓN ("1 LÍNEA RADIOPACA = 1 DISPOSITIVO"): Toda línea que descienda desde el tórax superior (Y<450) cerca de la línea media y cruce el diafragma en T10–T11 curvándose hacia la cámara gástrica (X>500) es EXCLUSIVAMENTE una SOG/SNG, nunca un catéter vascular.`;
+
+  const upperPiccGuard = upperPiccAlreadyDetected
+    ? 'RECONCILIACIÓN DE PICC ÚNICO: El PICC consignado ya fue detectado en acceso superior (clavícula/VCS). NO busques ni reportes un segundo PICC inferior salvo evidencia inequívoca de un catéter independiente ascendiendo desde la pelvis (Y>750) por VCI derecha (X<500).'
+    : '';
+
   const box = resolved.cropBox ?? [350, 180, 940, 820];
   const prompt = `MICRO-FASE 4 · EJE LUMBAR Y UMBILICAL T8–L5 (RECUADRO GLOBAL AP [${box.join(',')}])
 Dispositivos consignados a rastrear: ${targets || 'Accesos umbilicales/lumbares'}.
 Mapa vertebral previo: ${getVertebralMapSummary(body)}
-RECUERDA: X<500 = DER (Paciente: VCI/hígado/EID); X>500 = IZQ (Paciente: cámara gástrica/aorta/EII). Nunca informes una línea en X>500 como EID, y distingue SOG gruesa curvada hacia X>500 de filamentos vasculares finos. Verifica continuidad real desde el punto de entrada.
-Devuelve JSON plano (4 claves STRING):
-1. "continuidad_trayectos_y_lateralidad": Trazado continuo verificado desde entrada (DER X<500 vs IZQ X>500) y diferenciación explícita frente a sonda gástrica.
-2. "hallazgos_lumbares_umbilicales": Nivel vertebral exacto (T6–L5) de cada dispositivo consignado y clasificación ([ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA], [MALPOSICIONADA - ALERTA], o [NO VISUALIZADO EN EJE LUMBAR]).
-3. "alertas_lumbares_umbilicales": Viñetas de malposición/subóptimo o "Sin alertas en eje lumbar/umbilical."
-4. "anotaciones_json": JSON Array global 0..1000 para puntas subóptimas/críticas: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
+${sogExclusionBlock}
+${upperPiccGuard}
+REGLAS ANATÓMICAS OBLIGATORIAS:
+- REGLA DE LA VCI: Todo PICC de extremidad inferior (derecha o izquierda) drena hacia la VCI a la DERECHA de la columna vertebral (X < 500) y debe verse ascendiendo desde la pelvis (Y > 750). JAMÁS existe un PICC inferior en T10 sobre el lado izquierdo (X > 500).
+- DIFERENCIACIÓN SOG VS. VASCULAR: Una línea que baja desde el tórax superior (Y < 450) y cruza T10–T11 hacia cámara gástrica (X > 500) es exclusivamente SOG/SNG. Si no existe un segundo punto de entrada independiente desde pelvis (Y > 750) u ombligo, devuelve "lower_catheter_detected": "false" y [NO VISUALIZADO EN EJE LUMBAR].
+Devuelve JSON plano (5 claves STRING):
+1. "lower_catheter_detected": EXACTAMENTE "true" solo si existe un catéter vascular inferior real e independiente de la SOG con entrada desde pelvis (Y>750) u ombligo; de lo contrario EXACTAMENTE "false".
+2. "continuidad_trayectos_y_lateralidad": Trazado continuo verificado desde entrada pélvica/umbilical (DER X<500 vs IZQ X>500) y exclusión explícita de la SOG.
+3. "hallazgos_lumbares_umbilicales": Nivel vertebral exacto (T6–L5) de cada dispositivo vascular inferior confirmado y clasificación ([ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA], [MALPOSICIONADA - ALERTA], o [NO VISUALIZADO EN EJE LUMBAR]).
+4. "alertas_lumbares_umbilicales": Viñetas de malposición/subóptimo (solo si lower_catheter_detected="true") o "Sin alertas en eje lumbar/umbilical."
+5. "anotaciones_json": JSON Array global 0..1000 para puntas subóptimas/críticas (solo si lower_catheter_detected="true"): [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
 
   const { parsed, modelId, modelUsed } = await generateWithModelCascade({
     ai,
@@ -1343,19 +1436,31 @@ Devuelve JSON plano (4 claves STRING):
     responseSchema: PHASE4_LUMBAR_UMBILICAL_SCHEMA,
   });
 
+  const hallazgosLumbares = String(parsed.hallazgos_lumbares_umbilicales ?? '').trim();
+  const explicitLowerFlag = parseExplicitBooleanFlag(parsed.lower_catheter_detected);
+  const notSeenInLower = /NO\s+VISUALIZADO\s+EN\s+EJE\s+LUMBAR/i.test(hallazgosLumbares);
+  const lowerCatheterDetected =
+    explicitLowerFlag !== null ? explicitLowerFlag && !notSeenInLower : !notSeenInLower;
+
   return {
     statusCode: 200,
     payload: {
       phase: 4,
       phaseResult: {
+        lowerCatheterDetected,
         continuidad_trayectos_y_lateralidad: String(
           parsed.continuidad_trayectos_y_lateralidad ?? ''
         ).trim(),
-        hallazgos_lumbares_umbilicales: String(parsed.hallazgos_lumbares_umbilicales ?? '').trim(),
-        alertas_lumbares_umbilicales:
-          String(parsed.alertas_lumbares_umbilicales ?? '').trim() ||
-          'Sin alertas en eje lumbar/umbilical.',
-        anotaciones_json: String(parsed.anotaciones_json ?? '[]').trim() || '[]',
+        hallazgos_lumbares_umbilicales: lowerCatheterDetected
+          ? hallazgosLumbares
+          : hallazgosLumbares || 'Sin catéter vascular inferior independiente visualizado ([NO VISUALIZADO EN EJE LUMBAR]).',
+        alertas_lumbares_umbilicales: lowerCatheterDetected
+          ? String(parsed.alertas_lumbares_umbilicales ?? '').trim() ||
+            'Sin alertas en eje lumbar/umbilical.'
+          : 'Sin alertas en eje lumbar/umbilical.',
+        anotaciones_json: lowerCatheterDetected
+          ? String(parsed.anotaciones_json ?? '[]').trim() || '[]'
+          : '[]',
       },
       meta: {
         modelId,
@@ -1367,7 +1472,7 @@ Devuelve JSON plano (4 claves STRING):
   };
 }
 
-// PHASE 5 (Conditional: Sonda gástrica, Drenaje pleural, Otros): Tubes & Drains
+// PHASE 5 (Conditional: Sonda gástrica, Drenaje pleural, Otros — executed BEFORE vascular phases): Tubes & Drains
 async function handlePhase5(
   ai: GoogleGenAI,
   body: MicroPhaseRequestBody
@@ -1392,15 +1497,16 @@ async function handlePhase5(
     .filter(Boolean)
     .join(', ');
 
-  const box = resolved.cropBox ?? [250, 100, 850, 900];
-  const prompt = `MICRO-FASE 5 · SONDAS Y DRENAJES (RECUADRO GLOBAL AP [${box.join(',')}])
+  const box = resolved.cropBox ?? (checked.has('sonda_gastrica') ? [60, 150, 900, 880] : [250, 100, 850, 900]);
+  const prompt = `MICRO-FASE 5 · SONDAS Y DRENAJES — BLOQUEO DE TRAYECTO SOG (RECUADRO GLOBAL AP [${box.join(',')}])
 Dispositivos consignados: ${targets || 'Sonda gástrica / Drenaje pleural'}.
 Mapa vertebral previo: ${getVertebralMapSummary(body)}
-Evalúa trayecto, lateralidad (DER X<500 / IZQ X>500), punta distal y muesca/orificio lateral proximal.
-Devuelve JSON plano (3 claves STRING):
-1. "hallazgos_sondas_y_drenajes": Ubicación exacta y clasificación ([ÓPTIMA], [SUBÓPTIMA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]).
-2. "alertas_sondas_y_drenajes": Viñetas de alerta o "Sin alertas en sondas ni drenajes."
-3. "anotaciones_json": JSON Array global 0..1000 si hay malposición: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
+Sigue la continuidad completa de la SOG/SNG desde el estrecho torácico/esófago superior (Y<300), pasando por su cruce diafragmático (T10–T11) hasta la cámara gástrica (X>500). Evalúa punta distal y muesca/orificio lateral proximal.
+Devuelve JSON plano (4 claves STRING):
+1. "sogPathSummary": Resumen conciso con coordenadas aproximadas (X, Y en escala 0..1000) del trayecto continuo de la SOG desde esófago superior hasta cámara gástrica (ej: "SOG continua: esófago superior (X~500, Y~180) -> cruce diafragmático T10–T11 (X~520, Y~560) -> cámara gástrica (X~650, Y~720)"), o "Sin sonda gástrica identificada." si no aplica/no se observa.
+2. "hallazgos_sondas_y_drenajes": Ubicación exacta y clasificación ([ÓPTIMA], [SUBÓPTIMA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]).
+3. "alertas_sondas_y_drenajes": Viñetas de alerta o "Sin alertas en sondas ni drenajes."
+4. "anotaciones_json": JSON Array global 0..1000 si hay malposición: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
 
   const { parsed, modelId, modelUsed } = await generateWithModelCascade({
     ai,
@@ -1416,6 +1522,8 @@ Devuelve JSON plano (3 claves STRING):
     payload: {
       phase: 5,
       phaseResult: {
+        sogPathSummary:
+          String(parsed.sogPathSummary ?? '').trim() || 'Sin sonda gástrica identificada.',
         hallazgos_sondas_y_drenajes: String(parsed.hallazgos_sondas_y_drenajes ?? '').trim(),
         alertas_sondas_y_drenajes:
           String(parsed.alertas_sondas_y_drenajes ?? '').trim() ||
@@ -1611,19 +1719,23 @@ async function handlePhase8(
       `[Vía aérea y TET]\n- Relación clavículas/carina: ${String(p2.ubicacion_tet_vs_claviculas ?? '')}\n- Clasificación: ${String(p2.clasificacion_tet ?? '')}\n- Conducta: ${String(p2.conducta_tet ?? '')}\n- Anotaciones: ${String(p2.anotaciones_json ?? '[]')}`
     );
   }
+  if (p5) {
+    blocks.push(
+      `[Sondas y drenajes (trayecto SOG bloqueado)]\n- Trayecto SOG confirmado: ${String(p5.sogPathSummary ?? '')}\n- Hallazgos: ${String(p5.hallazgos_sondas_y_drenajes ?? '')}\n- Alertas: ${String(p5.alertas_sondas_y_drenajes ?? '')}\n- Anotaciones: ${String(p5.anotaciones_json ?? '[]')}`
+    );
+  }
   if (p3) {
     blocks.push(
-      `[Accesos vasculares claviculares y VCS]\n- Lado DER/IZQ: ${String(p3.inspeccion_lado_derecho_y_izquierdo ?? '')}\n- Hallazgos: ${String(p3.hallazgos_vasculares_superiores ?? '')}\n- Alertas: ${String(p3.alertas_vasculares_superiores ?? '')}\n- Anotaciones: ${String(p3.anotaciones_json ?? '[]')}`
+      `[Accesos vasculares claviculares y VCS]\n- PICC superior detectado: ${p3.piccUpperDetected === true ? 'SÍ' : p3.piccUpperDetected === false ? 'NO' : 'Indeterminado'}\n- Lado DER/IZQ: ${String(p3.inspeccion_lado_derecho_y_izquierdo ?? '')}\n- Hallazgos: ${String(p3.hallazgos_vasculares_superiores ?? '')}\n- Alertas: ${String(p3.alertas_vasculares_superiores ?? '')}\n- Anotaciones: ${String(p3.anotaciones_json ?? '[]')}`
     );
   }
   if (p4) {
     blocks.push(
-      `[Eje lumbar y umbilical]\n- Continuidad/lateralidad: ${String(p4.continuidad_trayectos_y_lateralidad ?? '')}\n- Hallazgos: ${String(p4.hallazgos_lumbares_umbilicales ?? '')}\n- Alertas: ${String(p4.alertas_lumbares_umbilicales ?? '')}\n- Anotaciones: ${String(p4.anotaciones_json ?? '[]')}`
+      `[Eje lumbar y umbilical]\n- Catéter vascular inferior independiente detectado: ${p4.lowerCatheterDetected === true ? 'SÍ' : p4.lowerCatheterDetected === false ? 'NO' : 'Indeterminado'}\n- Continuidad/lateralidad: ${String(p4.continuidad_trayectos_y_lateralidad ?? '')}\n- Hallazgos: ${String(p4.hallazgos_lumbares_umbilicales ?? '')}\n- Alertas: ${String(p4.alertas_lumbares_umbilicales ?? '')}\n- Anotaciones: ${String(p4.anotaciones_json ?? '[]')}`
     );
-  }
-  if (p5) {
+  } else if (p3?.piccUpperDetected === true) {
     blocks.push(
-      `[Sondas y drenajes]\n- Hallazgos: ${String(p5.hallazgos_sondas_y_drenajes ?? '')}\n- Alertas: ${String(p5.alertas_sondas_y_drenajes ?? '')}\n- Anotaciones: ${String(p5.anotaciones_json ?? '[]')}`
+      `[Reconciliación de PICC único]\n- El PICC consignado ya fue localizado en acceso superior (clavícula/VCS) y no existen CVU/CAU/PRISMA marcados; NO inventes ni reportes un segundo PICC inferior.`
     );
   }
   blocks.push(
@@ -1635,13 +1747,18 @@ async function handlePhase8(
     );
   }
 
+  const singlePiccSynthesisRule =
+    p3?.piccUpperDetected === true
+      ? '\n- RECONCILIACIÓN DE CANTIDAD (OBLIGATORIA): El clínico marcó una sola casilla de PICC / Epicutáneo y ya existe un PICC superior detectado. NO reportes un segundo PICC inferior salvo evidencia inequívoca de dos catéteres con puntos de entrada independientes, y JAMÁS cuentes la SOG en T9–T11 como catéter vascular.'
+      : '\n- PRINCIPIO DE EXCLUSIÓN (OBLIGATORIO): 1 línea radiopaca = 1 dispositivo. Jamás reportes el trayecto de la SOG (especialmente a nivel T9–L1) como PICC inferior, CVU o CAU.';
+
   const synthesisPrompt = `ANTECEDENTES CLÍNICOS DEL RECIÉN NACIDO:
 - Peso: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'No informado'} (referencia vertebral: ${refVertebral})
 - Edad Gestacional: ${ctx.edadGestacionalSemanas ? `${ctx.edadGestacionalSemanas} semanas` : 'No informada'}
 - Días de vida: ${ctx.diasDeVida || 'No informados'}
 - Soporte respiratorio: ${ctx.soporteRespiratorio || 'Sin apoyo'}
 - Región y proyecciones: ${body.region || 'Tórax y Abdomen'} · ${lateralDetected ? 'AP + Lateral' : 'AP única'}
-- Dispositivos invasivos consignados (ALCANCE ESTRICTO): ${reportedDevicesSummary}
+- Dispositivos invasivos consignados (ALCANCE ESTRICTO): ${reportedDevicesSummary}${singlePiccSynthesisRule}
 
 DATOS CONSOLIDADOS DE LECTURA (USO INTERNO — NO MENCIONAR FASES, FILTROS, RECORTES, REGLAS NI ALGORITMOS EN EL INFORME):
 ${blocks.join('\n\n')}
@@ -1712,13 +1829,17 @@ SALIDA JSON PLANA (10 claves STRING en español radiológico médico formal):
   );
 
   // Merge annotations from Phase 8 with all valid upstream micro-phase annotations (Phases 2..7)
+  // Skip phase4 annotations when lowerCatheterDetected === false to prevent phantom lower-PICC pins
   const phase8Annotations = parseCriticalAnnotations(
     parsed.anotaciones_criticas_json,
     lateralDetected
   );
   const upstreamAnnotations: ParsedCriticalAnnotation[] = [];
-  for (const key of ['phase2', 'phase3', 'phase4', 'phase5', 'phase6', 'phase7'] as const) {
+  for (const key of ['phase2', 'phase5', 'phase3', 'phase4', 'phase6', 'phase7'] as const) {
     const block = pr[key] as Record<string, unknown> | undefined;
+    if (key === 'phase4' && block?.lowerCatheterDetected === false) {
+      continue;
+    }
     if (block && typeof block.anotaciones_json === 'string') {
       upstreamAnnotations.push(...parseCriticalAnnotations(block.anotaciones_json, lateralDetected));
     }

@@ -380,7 +380,15 @@ export function App() {
           metricasBasales: assets.metricasBasales,
         };
 
-        // Dynamically build queue containing ONLY active micro-phases for this patient
+        const checkedDevices = new Set(targetContext.dispositivosPresentes ?? []);
+        const hasExplicitLowerVascular =
+          checkedDevices.has('cvu') ||
+          checkedDevices.has('cau') ||
+          checkedDevices.has('prisma');
+        const hasPiccMarked = checkedDevices.has('picc');
+
+        // Dynamically build queue in strict anatomical evaluation order:
+        // 1) calib -> 2) airway -> 3) tubes_drains (locks SOG path first) -> 4) clavicle_vcs -> 5) lumbar_umbilical (conditional) -> 6) parenchyma -> 7) lateral -> 8) synthesis
         const activeQueue: ActiveMicroPhaseTask[] = [
           {
             phase: 1,
@@ -395,27 +403,9 @@ export function App() {
           activeQueue.push({
             phase: 2,
             phaseKey: 'airway',
-            title: 'Vía aérea y clavículas',
+            title: 'Vía aérea y TET',
             detail: 'Relación de TET frente a clavículas mediales (T1) y carina (T4)',
             imageAsset: assets.airwayCrop,
-          });
-        }
-        if (assets.clavicleVcsCrop) {
-          activeQueue.push({
-            phase: 3,
-            phaseKey: 'clavicle_vcs',
-            title: 'Rastreo vascular clavicular y VCS',
-            detail: 'Realce óseo y tubular sobre clavículas, subclavias y vena cava superior',
-            imageAsset: assets.clavicleVcsCrop,
-          });
-        }
-        if (assets.lumbarUmbilicalCrop) {
-          activeQueue.push({
-            phase: 4,
-            phaseKey: 'lumbar_umbilical',
-            title: 'Rastreo umbilical y eje lumbar',
-            detail: 'Continuidad de CVU, CAU, PRISMA o PICC inferior en T8–L5',
-            imageAsset: assets.lumbarUmbilicalCrop,
           });
         }
         if (assets.tubesDrainCrop) {
@@ -423,8 +413,26 @@ export function App() {
             phase: 5,
             phaseKey: 'tubes_drains',
             title: 'Sondas y drenajes',
-            detail: 'Trayecto esofágico, cámara gástrica y drenajes torácicos',
+            detail: 'Trayecto esofágico continuo hasta cámara gástrica y drenajes torácicos',
             imageAsset: assets.tubesDrainCrop,
+          });
+        }
+        if (assets.clavicleVcsCrop) {
+          activeQueue.push({
+            phase: 3,
+            phaseKey: 'clavicle_vcs',
+            title: 'Cintura escapular y VCS',
+            detail: 'Realce óseo y tubular sobre clavículas, subclavias y vena cava superior',
+            imageAsset: assets.clavicleVcsCrop,
+          });
+        }
+        if (assets.lumbarUmbilicalCrop && (hasExplicitLowerVascular || hasPiccMarked)) {
+          activeQueue.push({
+            phase: 4,
+            phaseKey: 'lumbar_umbilical',
+            title: 'Eje umbilical y lumbar',
+            detail: 'Continuidad de CVU, CAU, PRISMA o PICC inferior en VCI derecha (T8–L5)',
+            imageAsset: assets.lumbarUmbilicalCrop,
           });
         }
 
@@ -479,7 +487,6 @@ export function App() {
 
         for (let idx = 0; idx < activeQueue.length; idx++) {
           const task = activeQueue[idx];
-          const isLastTask = idx === activeQueue.length - 1;
 
           setActiveStepIndex(idx);
           setConsoleSteps(buildConsoleState(idx));
@@ -523,6 +530,24 @@ export function App() {
             }
             accumulatedResults[`phase${task.phase}`] = payload.phaseResult;
 
+            // Short-circuit lumbar_umbilical if clavicle_vcs did NOT explicitly report piccUpperDetected: false
+            // and no explicit lower access (CVU, CAU, PRISMA) was requested.
+            if (task.phaseKey === 'clavicle_vcs') {
+              const shouldRunLumbar =
+                hasExplicitLowerVascular ||
+                (hasPiccMarked && payload.phaseResult.piccUpperDetected === false);
+              if (!shouldRunLumbar) {
+                const lumbarIdx = activeQueue.findIndex(
+                  (item) => item.phaseKey === 'lumbar_umbilical'
+                );
+                if (lumbarIdx > idx) {
+                  activeQueue.splice(lumbarIdx, 1);
+                  setConsoleSteps(buildConsoleState(idx));
+                }
+              }
+            }
+
+            const isLastTask = idx === activeQueue.length - 1;
             // Mandatory 7.5 s cooldown between active requests (< 8 req/min to prevent 429)
             if (!isLastTask) {
               await sleepCancellable(MICRO_PHASE_COOLDOWN_MS, runId);
