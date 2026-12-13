@@ -18,6 +18,7 @@ import {
 import {
   isMultiExposureReport,
   isNicuRadxReport,
+  type AnalysisResponseMeta,
   type AnyRadiologyReport,
   type ClinicalContext,
   type NicuRadxRadiologyReport,
@@ -29,6 +30,7 @@ interface SystematicReportViewProps {
   context: ClinicalContext;
   timestamp?: string;
   sourceImages: RadiographImage[];
+  meta?: AnalysisResponseMeta | null;
 }
 
 function formatNicuRadxPlainText(
@@ -123,6 +125,7 @@ export const SystematicReportView: React.FC<SystematicReportViewProps> = ({
   context,
   timestamp,
   sourceImages,
+  meta,
 }) => {
   const [copied, setCopied] = useState(false);
   const [copiedSynthesis, setCopiedSynthesis] = useState(false);
@@ -299,8 +302,9 @@ export const SystematicReportView: React.FC<SystematicReportViewProps> = ({
         >
           <Info className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            Lectura generada con motor estándar gratuito (gemini-4-hydrogen) — confirmar hallazgos
-            sutiles y posiciones de catéteres directamente en monitor PACS.
+            Lectura generada con motor estándar gratuito (
+            {meta?.modelId || meta?.modelUsed || 'gemini-4-hydrogen'}) — confirmar hallazgos sutiles
+            y posiciones de catéteres directamente en monitor PACS.
           </p>
         </div>
 

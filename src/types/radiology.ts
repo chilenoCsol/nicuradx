@@ -326,6 +326,37 @@ export interface DirectedLandmarkZoom {
   height: number;
 }
 
+export interface PhasedImageAsset {
+  id: string;
+  label: string;
+  projection: 'AP' | 'Lateral';
+  modality: 'CLAHE' | 'Negativo' | 'Parénquima' | 'Lateral';
+  base64Data: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  cropBox?: [number, number, number, number];
+}
+
+export interface PhasedAnalysisAssets {
+  phase1: {
+    apClaheOverview: PhasedImageAsset;
+    airwayZoomNeg?: PhasedImageAsset;
+  };
+  phase2: {
+    vascularZoomClahe?: PhasedImageAsset;
+    gastricZoomClahe?: PhasedImageAsset;
+    hasConsignedPhase2Devices: boolean;
+  };
+  phase3: {
+    apParenchymaOverview: PhasedImageAsset;
+    basalZoomParenchyma: PhasedImageAsset;
+    lateralOverview?: PhasedImageAsset;
+    metricasBasales: BasalDensityMetrics;
+  };
+  hasLateral: boolean;
+}
+
 export type AnnotationCategory = 'critico' | 'dispositivo' | 'parenquima' | 'abdomen' | 'oseo';
 
 export type AnnotationChannelTarget = 1 | 2 | 3 | 4 | 'lateral';

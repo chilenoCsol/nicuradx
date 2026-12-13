@@ -3,6 +3,8 @@ import type {
   ClinicalContext,
   DirectedLandmarkZoom,
   MultiExposureChannel,
+  PhasedAnalysisAssets,
+  PhasedImageAsset,
 } from '../types/radiology';
 
 const AP_CLAHE_MAX_WIDTH_PX = 1280;
@@ -686,4 +688,268 @@ export async function generateDirectedLandmarkZooms(
     tiles.push(await renderCroppedLandmarkTile(apImg, blueprint));
   }
   return tiles;
+}
+
+function renderPhasedCropAsset(
+  img: HTMLImageElement,
+  params: {
+    id: string;
+    label: string;
+    modality: 'CLAHE' | 'Negativo' | 'Parénquima';
+    cropBox: [number, number, number, number];
+    maxPx: number;
+    jpegQuality: number;
+    maxZoomFactor: number;
+    highBoostClahe?: boolean;
+  }
+): PhasedImageAsset {
+  const natW = img.naturalWidth || img.width;
+  const natH = img.naturalHeight || img.height;
+  const [yMinN, xMinN, yMaxN, xMaxN] = params.cropBox;
+
+  const sx = Math.max(0, Math.round((xMinN / 1000) * natW));
+  const sy = Math.max(0, Math.round((yMinN / 1000) * natH));
+  const sw = Math.max(32, Math.min(natW - sx, Math.round(((xMaxN - xMinN) / 1000) * natW)));
+  const sh = Math.max(32, Math.min(natH - sy, Math.round(((yMaxN - yMinN) / 1000) * natH)));
+
+  const longestSide = Math.max(sw, sh);
+  const scale = Math.min(params.maxZoomFactor, params.maxPx / longestSide);
+  const outW = Math.min(params.maxPx, Math.max(240, Math.round(sw * scale)));
+  const outH = Math.min(params.maxPx, Math.max(240, Math.round(sh * scale)));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    throw new Error('No se pudo generar el recorte dirigido en Canvas 2D.');
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+
+  const rgba = ctx.getImageData(0, 0, outW, outH).data;
+  const cleanGray = extractDeMoiredLuminance(rgba, outW, outH);
+
+  let enhanced: Uint8Array;
+  if (params.modality === 'Negativo') {
+    const clahe = applyClahe(cleanGray, outW, outH, 6, 6, 2.6);
+    const sharp = applyUnsharpMask(clahe, outW, outH, 0.9);
+    enhanced = new Uint8Array(sharp.length);
+    for (let i = 0; i < sharp.length; i++) {
+      enhanced[i] = clampByte((255 - sharp[i] - 128) * 1.2 + 128);
+    }
+  } else if (params.modality === 'Parénquima') {
+    const claheSoft = applyClahe(cleanGray, outW, outH, 6, 6, 1.6);
+    enhanced = new Uint8Array(claheSoft.length);
+    for (let i = 0; i < claheSoft.length; i++) {
+      enhanced[i] = clampByte(((claheSoft[i] - 128) * 0.84 + 128) * 1.15);
+    }
+  } else if (params.highBoostClahe) {
+    const clahe = applyClahe(cleanGray, outW, outH, 6, 6, 2.9);
+    enhanced = applyUnsharpMask(clahe, outW, outH, 1.05);
+  } else {
+    const clahe = applyClahe(cleanGray, outW, outH, 6, 6, 2.6);
+    enhanced = applyUnsharpMask(clahe, outW, outH, 0.78);
+  }
+
+  const encoded = grayscaleToDataUrl(enhanced, outW, outH, params.jpegQuality);
+  return {
+    id: params.id,
+    label: params.label,
+    projection: 'AP',
+    modality: params.modality,
+    base64Data: extractBase64FromDataUrl(encoded.dataUrl),
+    mimeType: 'image/jpeg',
+    width: encoded.width,
+    height: encoded.height,
+    cropBox: params.cropBox,
+  };
+}
+
+/**
+ * Generates lightweight phase-specific image bundles for the 4-phase radiological pipeline:
+ * - Phase 1 (Calibration & Airway): AP CLAHE 1024px @ 0.82 + optional 3x Negative TET/Carina 768px @ 0.86
+ * - Phase 2 (Vascular Devices & Tubes): optional 3x CLAHE+Unsharp Vascular Axis 800px @ 0.88 + optional 2x CLAHE Gastric 700px @ 0.84
+ * - Phase 3 (Tissue Analysis): AP Parenchyma 1024px @ 0.78 + 2x Basal Parenchyma 768px @ 0.80 + optional Lateral 1024px @ 0.80 + basal luminance audit
+ */
+export async function preparePhasedAnalysisAssets(
+  apDataUrl: string,
+  context: ClinicalContext,
+  lateralDataUrl?: string
+): Promise<PhasedAnalysisAssets> {
+  const [apImg, lateralPrepared] = await Promise.all([
+    loadHtmlImage(apDataUrl),
+    lateralDataUrl ? prepareStandardHighQualityProjection(lateralDataUrl) : Promise.resolve(null),
+  ]);
+
+  // Base AP 1024px canvas for Phase 1 CLAHE overview, Phase 3 Parenchyma overview & basal luminance audit
+  const overviewSize = computeTargetSize(
+    apImg.naturalWidth || apImg.width,
+    apImg.naturalHeight || apImg.height,
+    1024
+  );
+  const overviewCanvas = document.createElement('canvas');
+  overviewCanvas.width = overviewSize.width;
+  overviewCanvas.height = overviewSize.height;
+  const overviewCtx = overviewCanvas.getContext('2d', { willReadFrequently: true });
+  if (!overviewCtx) {
+    throw new Error('Tu navegador no permite crear un contexto Canvas 2D para el procesamiento por fases.');
+  }
+  overviewCtx.imageSmoothingEnabled = true;
+  overviewCtx.imageSmoothingQuality = 'high';
+  overviewCtx.fillStyle = '#000000';
+  overviewCtx.fillRect(0, 0, overviewSize.width, overviewSize.height);
+  overviewCtx.drawImage(apImg, 0, 0, overviewSize.width, overviewSize.height);
+
+  const overviewPixels = overviewCtx.getImageData(0, 0, overviewSize.width, overviewSize.height).data;
+  const cleanGray = extractDeMoiredLuminance(overviewPixels, overviewSize.width, overviewSize.height);
+  const metricasBasales = computeBasalDensityAudit(cleanGray, overviewSize.width, overviewSize.height);
+
+  // Phase 1: AP CLAHE Overview (1024px, JPEG 0.82)
+  const claheOverview = applyClahe(cleanGray, overviewSize.width, overviewSize.height, 8, 8, 2.8);
+  const claheOverviewSharp = applyUnsharpMask(claheOverview, overviewSize.width, overviewSize.height, 0.85);
+  const apClaheEncoded = grayscaleToDataUrl(
+    claheOverviewSharp,
+    overviewSize.width,
+    overviewSize.height,
+    0.82
+  );
+  const apClaheOverview: PhasedImageAsset = {
+    id: 'p1-ap-clahe-overview',
+    label: 'Panorámica AP · De-Moiré + CLAHE (Calibración T1–L5)',
+    projection: 'AP',
+    modality: 'CLAHE',
+    base64Data: extractBase64FromDataUrl(apClaheEncoded.dataUrl),
+    mimeType: 'image/jpeg',
+    width: apClaheEncoded.width,
+    height: apClaheEncoded.height,
+  };
+
+  // Phase 3: AP Parenchyma Overview (1024px, JPEG 0.78)
+  const parenchymaGray = new Uint8Array(cleanGray.length);
+  for (let i = 0; i < cleanGray.length; i++) {
+    const val = ((cleanGray[i] - 128) * 0.78 + 128) * 1.22;
+    parenchymaGray[i] = clampByte(val);
+  }
+  const apParenchymaEncoded = grayscaleToDataUrl(
+    parenchymaGray,
+    overviewSize.width,
+    overviewSize.height,
+    0.78
+  );
+  const apParenchymaOverview: PhasedImageAsset = {
+    id: 'p3-ap-parenchyma-overview',
+    label: 'Panorámica AP · Ventana Parenquimatosa',
+    projection: 'AP',
+    modality: 'Parénquima',
+    base64Data: extractBase64FromDataUrl(apParenchymaEncoded.dataUrl),
+    mimeType: 'image/jpeg',
+    width: apParenchymaEncoded.width,
+    height: apParenchymaEncoded.height,
+  };
+
+  // Determine consigned devices per phase
+  const checked = new Set(context.dispositivosPresentes ?? []);
+  const support = context.soporteRespiratorio || 'Sin apoyo';
+  const hasAirwayTarget =
+    checked.has('tet') || support === 'VMI' || support === 'VAFO';
+  const hasVascularOrOtherTarget =
+    checked.has('picc') ||
+    checked.has('cvu') ||
+    checked.has('cau') ||
+    checked.has('cvc_arrow') ||
+    checked.has('cvc_broviac') ||
+    checked.has('ecmo') ||
+    checked.has('prisma') ||
+    checked.has('drenaje_pleural') ||
+    checked.has('otros');
+  const hasGastricTarget = checked.has('sonda_gastrica');
+
+  // Phase 1 optional crop: 3x Airway / TET / Carina (y: 12%..45%, x: 32%..68%, 768px, JPEG 0.86, Negativo sobre CLAHE)
+  const airwayZoomNeg = hasAirwayTarget
+    ? renderPhasedCropAsset(apImg, {
+        id: 'p1-airway-zoom-neg',
+        label: 'Recorte 3× · Vía Aérea, TET y Carina (Negativo sobre CLAHE)',
+        modality: 'Negativo',
+        cropBox: [120, 320, 450, 680],
+        maxPx: 768,
+        jpegQuality: 0.86,
+        maxZoomFactor: 3.0,
+      })
+    : undefined;
+
+  // Phase 2 optional crop A: 3x Vascular Central & Lumbar Axis (y: 18%..92%, x: 30%..70%, 800px, JPEG 0.88, CLAHE + high Unsharp)
+  const vascularZoomClahe = hasVascularOrOtherTarget
+    ? renderPhasedCropAsset(apImg, {
+        id: 'p2-vascular-zoom-clahe',
+        label: 'Recorte 3× · Eje Vascular Central y Lumbar T3–L5 (CLAHE + Alto Realce)',
+        modality: 'CLAHE',
+        cropBox: [180, 300, 920, 700],
+        maxPx: 800,
+        jpegQuality: 0.88,
+        maxZoomFactor: 3.0,
+        highBoostClahe: true,
+      })
+    : undefined;
+
+  // Phase 2 optional crop B: 2x Gastroesophageal Junction & Gastric Bubble (y: 42%..84%, x: 35%..88%, 700px, JPEG 0.84, CLAHE)
+  const gastricZoomClahe = hasGastricTarget
+    ? renderPhasedCropAsset(apImg, {
+        id: 'p2-gastric-zoom-clahe',
+        label: 'Recorte 2× · Unión Gastroesofágica y Cámara Gástrica (CLAHE)',
+        modality: 'CLAHE',
+        cropBox: [420, 350, 840, 880],
+        maxPx: 700,
+        jpegQuality: 0.84,
+        maxZoomFactor: 2.2,
+      })
+    : undefined;
+
+  // Phase 3 always crop: 2x Pulmonary Bases & Hemidiaphragms (y: 24%..62%, x: 12%..88%, 768px, JPEG 0.80, Parénquima)
+  const basalZoomParenchyma = renderPhasedCropAsset(apImg, {
+    id: 'p3-basal-zoom-parenchyma',
+    label: 'Recorte 2× · Bases Pulmonares y Hemidiafragmas (Parénquima)',
+    modality: 'Parénquima',
+    cropBox: [240, 120, 620, 880],
+    maxPx: 768,
+    jpegQuality: 0.80,
+    maxZoomFactor: 2.2,
+  });
+
+  // Phase 3 optional Lateral projection (1024px, JPEG 0.80)
+  const lateralOverview: PhasedImageAsset | undefined = lateralPrepared
+    ? {
+        id: 'p3-lateral-overview',
+        label: 'Proyección Lateral / Rayo Horizontal (1024px)',
+        projection: 'Lateral',
+        modality: 'Lateral',
+        base64Data: lateralPrepared.base64Data,
+        mimeType: lateralPrepared.mimeType,
+        width: lateralPrepared.width,
+        height: lateralPrepared.height,
+      }
+    : undefined;
+
+  return {
+    phase1: {
+      apClaheOverview,
+      ...(airwayZoomNeg ? { airwayZoomNeg } : {}),
+    },
+    phase2: {
+      ...(vascularZoomClahe ? { vascularZoomClahe } : {}),
+      ...(gastricZoomClahe ? { gastricZoomClahe } : {}),
+      hasConsignedPhase2Devices: Boolean(vascularZoomClahe || gastricZoomClahe),
+    },
+    phase3: {
+      apParenchymaOverview,
+      basalZoomParenchyma,
+      ...(lateralOverview ? { lateralOverview } : {}),
+      metricasBasales,
+    },
+    hasLateral: Boolean(lateralOverview),
+  };
 }

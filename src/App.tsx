@@ -5,7 +5,6 @@ import {
   BookOpen,
   Clock,
   FileText,
-  Loader2,
   Moon,
   Sun,
   Trash2,
@@ -14,6 +13,11 @@ import { RadiographViewer } from './components/RadiographViewer';
 import { ClinicalContextForm } from './components/ClinicalContextForm';
 import { SystematicReportView } from './components/SystematicReportView';
 import {
+  ReportProgressConsole,
+  type AnalysisPhaseNumber,
+  type PhaseStepStatus,
+} from './components/ReportProgressConsole';
+import {
   RADIOLOGY_REFERENCES,
   SYSTEMATIC_GUIDE_SECTIONS,
 } from './data/sampleCases';
@@ -21,16 +25,13 @@ import {
   getVertebralReference,
   isMultiExposureReport,
   isNicuRadxReport,
+  type AnalysisResponseMeta,
   type AnyRadiologyReport,
   type ClinicalContext,
   type RadiographImage,
   type SavedStudyRecord,
 } from './types/radiology';
-import {
-  generateDirectedLandmarkZooms,
-  generateMultiExposureChannels,
-  prepareStandardHighQualityProjection,
-} from './utils/multiExposure';
+import { preparePhasedAnalysisAssets } from './utils/multiExposure';
 
 type ActiveTab = 'estudio' | 'protocolo' | 'historial' | 'referencias';
 
@@ -90,8 +91,17 @@ export function App() {
   const [activeImageId, setActiveImageId] = useState<string | null>(null);
   const [context, setContext] = useState<ClinicalContext>(INITIAL_CONTEXT);
   const [report, setReport] = useState<AnyRadiologyReport | null>(null);
+  const [reportMeta, setReportMeta] = useState<AnalysisResponseMeta | null>(null);
   const [reportTimestamp, setReportTimestamp] = useState<string>('');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [currentPhase, setCurrentPhase] = useState<AnalysisPhaseNumber>(1);
+  const [hasPhase2Devices, setHasPhase2Devices] = useState(false);
+  const [phaseStatuses, setPhaseStatuses] = useState<Record<AnalysisPhaseNumber, PhaseStepStatus>>({
+    1: 'pending',
+    2: 'pending',
+    3: 'pending',
+    4: 'pending',
+  });
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Vertebral calibration estimator state inside Protocolo
@@ -175,10 +185,74 @@ export function App() {
     setActiveImageId(null);
     setContext(INITIAL_CONTEXT);
     setReport(null);
+    setReportMeta(null);
     setReportTimestamp('');
     setErrorMsg(null);
     setActiveTab('estudio');
   }, []);
+
+  const postPhaseRequest = useCallback(
+    async <T extends Record<string, unknown>>(requestBody: Record<string, unknown>): Promise<T> => {
+      const response = await fetch('/api/analyze-radiograph', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+      });
+
+      const rawBody = await response.text();
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+      } catch {
+        if (!response.ok) {
+          if (response.status === 503 || response.status === 502 || response.status === 504) {
+            throw new Error(
+              'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
+            );
+          }
+          if (response.status === 429) {
+            throw new Error(
+              'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.'
+            );
+          }
+          if (response.status === 413) {
+            throw new Error(
+              'Las imágenes enviadas superan el tamaño máximo permitido. Intenta cargar una captura más liviana.'
+            );
+          }
+          throw new Error(
+            'El servidor de análisis presentó un inconveniente temporal. Por favor, presiona Reintentar en unos segundos.'
+          );
+        }
+        throw new Error(
+          'El servidor de análisis devolvió una respuesta incompleta. Por favor, presiona Reintentar en unos segundos.'
+        );
+      }
+
+      if (!response.ok) {
+        const apiErr = typeof payload.error === 'string' ? payload.error : '';
+        if (apiErr && !/\[Google API|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL/i.test(apiErr)) {
+          throw new Error(apiErr);
+        }
+        if (response.status === 503 || response.status === 502 || response.status === 504) {
+          throw new Error(
+            'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
+          );
+        }
+        if (response.status === 429) {
+          throw new Error(
+            'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.'
+          );
+        }
+        throw new Error(
+          'No se pudo completar el análisis radiológico en este momento. Por favor, presiona Reintentar en unos segundos.'
+        );
+      }
+
+      return payload as T;
+    },
+    []
+  );
 
   const runAnalysis = useCallback(
     async (targetImages: RadiographImage[], targetContext: ClinicalContext) => {
@@ -186,7 +260,15 @@ export function App() {
       setIsAnalyzing(true);
       setErrorMsg(null);
       setReport(null);
+      setReportMeta(null);
       setReportTimestamp('');
+      setCurrentPhase(1);
+      setPhaseStatuses({
+        1: 'active',
+        2: 'pending',
+        3: 'pending',
+        4: 'pending',
+      });
 
       try {
         const primaryApIndex = Math.max(
@@ -200,142 +282,136 @@ export function App() {
         const lateralImg = secondaryImages.find(
           (img) => img.projection === 'Lateral' || img.projection === 'Rayo Horizontal'
         );
-        const hasLateral = Boolean(lateralImg);
 
-        // Asymmetric image budget (max 4–5 images, < 950 KB):
-        // 1) AP CLAHE + Edge (1280px, JPEG 0.85, HIGH)
-        // 2) AP Parenchyma Window (896px, JPEG 0.75, MEDIUM)
-        // 3) Lateral projection if attached (1024px, JPEG 0.80, MEDIUM)
-        // 4) Up to 2 conditional 3x/2x device crops (800px, JPEG 0.88, HIGH)
-        const [multiExposureResult, directedZooms, preparedLateral] = await Promise.all([
-          generateMultiExposureChannels(primaryAp.dataUrl),
-          generateDirectedLandmarkZooms(primaryAp.dataUrl, targetContext),
-          lateralImg
-            ? prepareStandardHighQualityProjection(lateralImg.dataUrl).then((processed) => ({
-                base64Data: processed.base64Data,
-                mimeType: processed.mimeType,
-                width: processed.width,
-                height: processed.height,
-                wasResized: processed.wasResized,
-                projection: lateralImg.projection,
-                region: lateralImg.region,
-                name: lateralImg.name,
-                preferredResolution: 'MEDIUM' as const,
-              }))
-            : Promise.resolve(null),
-        ]);
-
-        // Keep all 4 channels available locally, transmit ONLY Channel 2 (CLAHE 1280px) & Channel 4 (Parénquima 896px)
-        const selectedApChannels = multiExposureResult.channels
-          .filter((ch) => ch.channelNumber === 2 || ch.channelNumber === 4)
-          .sort((a, b) => a.channelNumber - b.channelNumber);
-
-        const preparedImages = [
-          ...selectedApChannels.map((ch) => ({
-            base64Data: ch.base64Data,
-            mimeType: ch.mimeType,
-            width: ch.width,
-            height: ch.height,
-            wasResized: false,
-            projection: primaryAp.projection,
-            region: primaryAp.region,
-            name: `${primaryAp.name} (${ch.shortLabel})`,
-            channelNumber: ch.channelNumber,
-            channelLabel: ch.label,
-            filterSpec: ch.filterSpec,
-            preferredResolution: ch.channelNumber === 2 ? ('HIGH' as const) : ('MEDIUM' as const),
-          })),
-          ...(preparedLateral ? [preparedLateral] : []),
-        ];
-
-        const preparedDirectedZooms = directedZooms
-          .filter((z) => typeof z.base64Data === 'string' && z.base64Data.length >= 64)
-          .slice(0, 2)
-          .map((z) => ({
-            id: z.id,
-            title: z.title,
-            magnification: z.magnification,
-            modality: z.modality,
-            projection: z.projection,
-            triggerReason: z.triggerReason,
-            landmarksTargeted: z.landmarksTargeted,
-            cropBox: z.cropBox,
-            base64Data: z.base64Data!,
-            mimeType: 'image/jpeg',
-            preferredResolution: 'HIGH' as const,
-          }));
+        // Local Canvas packaging into lightweight phase-specific bundles
+        const assets = await preparePhasedAnalysisAssets(
+          primaryAp.dataUrl,
+          targetContext,
+          lateralImg?.dataUrl
+        );
+        const shouldRunPhase2 = assets.phase2.hasConsignedPhase2Devices;
+        setHasPhase2Devices(shouldRunPhase2);
 
         const enrichedContext: ClinicalContext = {
           ...targetContext,
-          metricasBasales: multiExposureResult.metricasBasales,
+          metricasBasales: assets.phase3.metricasBasales,
         };
 
-        const response = await fetch('/api/analyze-radiograph', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            images: preparedImages,
-            directedZoomImages: preparedDirectedZooms,
-            originalProjectionCount: targetImages.length,
-            hasLateral,
-            context: enrichedContext,
-          }),
+        // FASE 1: Calibración Vertebral T1–L5, Calidad Técnica y Vía Aérea / TET
+        const phase1Payload = await postPhaseRequest<{
+          phase1Result?: Record<string, unknown>;
+          meta?: AnalysisResponseMeta;
+        }>({
+          phase: 1,
+          apClaheOverview: assets.phase1.apClaheOverview,
+          ...(assets.phase1.airwayZoomNeg ? { airwayZoomNeg: assets.phase1.airwayZoomNeg } : {}),
+          hasLateral: assets.hasLateral,
+          region: primaryAp.region,
+          context: enrichedContext,
         });
 
-        const rawBody = await response.text();
-        let payload: { report?: AnyRadiologyReport; error?: string } = {};
-        try {
-          payload = rawBody ? (JSON.parse(rawBody) as typeof payload) : {};
-        } catch {
-          if (!response.ok) {
-            if (response.status === 503 || response.status === 502 || response.status === 504) {
-              throw new Error(
-                'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
-              );
-            }
-            if (response.status === 429) {
-              throw new Error(
-                'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.'
-              );
-            }
-            if (response.status === 413) {
-              throw new Error(
-                'Las imágenes enviadas superan el tamaño máximo permitido. Intenta cargar una captura más liviana.'
-              );
-            }
-            throw new Error(
-              'El servidor de análisis presentó un inconveniente temporal. Por favor, presiona Reintentar en unos segundos.'
-            );
-          }
+        if (!phase1Payload.phase1Result) {
+          throw new Error(
+            'La Fase 1 devolvió un resultado incompleto. Por favor, presiona Reintentar en unos segundos.'
+          );
+        }
+
+        // FASE 2: Dispositivos Vasculares y Sondas (solo si hay dispositivos consignados; si no, omite llamada de red)
+        let phase2Result: Record<string, unknown> | null = null;
+        if (shouldRunPhase2) {
+          setCurrentPhase(2);
+          setPhaseStatuses({
+            1: 'completed',
+            2: 'active',
+            3: 'pending',
+            4: 'pending',
+          });
+
+          const phase2Payload = await postPhaseRequest<{
+            phase2Result?: Record<string, unknown>;
+            meta?: AnalysisResponseMeta;
+          }>({
+            phase: 2,
+            ...(assets.phase2.vascularZoomClahe
+              ? { vascularZoomClahe: assets.phase2.vascularZoomClahe }
+              : {}),
+            ...(assets.phase2.gastricZoomClahe
+              ? { gastricZoomClahe: assets.phase2.gastricZoomClahe }
+              : {}),
+            phase1Result: phase1Payload.phase1Result,
+            context: enrichedContext,
+          });
+
+          phase2Result = phase2Payload.phase2Result ?? null;
+        }
+
+        // FASE 3: Análisis Tisular Torácico, Abdominal y Marco Óseo
+        setCurrentPhase(3);
+        setPhaseStatuses({
+          1: 'completed',
+          2: shouldRunPhase2 ? 'completed' : 'skipped',
+          3: 'active',
+          4: 'pending',
+        });
+
+        const phase3Payload = await postPhaseRequest<{
+          phase3Result?: Record<string, unknown>;
+          meta?: AnalysisResponseMeta;
+        }>({
+          phase: 3,
+          apParenchymaOverview: assets.phase3.apParenchymaOverview,
+          basalZoomParenchyma: assets.phase3.basalZoomParenchyma,
+          ...(assets.phase3.lateralOverview
+            ? { lateralOverview: assets.phase3.lateralOverview }
+            : {}),
+          metricasBasales: assets.phase3.metricasBasales,
+          phase1Result: phase1Payload.phase1Result,
+          hasLateral: assets.hasLateral,
+          region: primaryAp.region,
+          context: enrichedContext,
+        });
+
+        if (!phase3Payload.phase3Result) {
+          throw new Error(
+            'La Fase 3 devolvió un resultado incompleto. Por favor, presiona Reintentar en unos segundos.'
+          );
+        }
+
+        // FASE 4: Integración Clínica y Dictamen Radiológico Formal (sin imágenes)
+        setCurrentPhase(4);
+        setPhaseStatuses({
+          1: 'completed',
+          2: shouldRunPhase2 ? 'completed' : 'skipped',
+          3: 'completed',
+          4: 'active',
+        });
+
+        const phase4Payload = await postPhaseRequest<{
+          report?: AnyRadiologyReport;
+          meta?: AnalysisResponseMeta;
+        }>({
+          phase: 4,
+          phase1Result: phase1Payload.phase1Result,
+          phase2Result,
+          phase3Result: phase3Payload.phase3Result,
+          hasLateral: assets.hasLateral,
+          originalProjectionCount: targetImages.length,
+          region: primaryAp.region,
+          context: enrichedContext,
+        });
+
+        if (!phase4Payload.report) {
           throw new Error(
             'El servidor de análisis devolvió una respuesta incompleta. Por favor, presiona Reintentar en unos segundos.'
           );
         }
 
-        if (!response.ok) {
-          if (payload.error && !/\[Google API|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL/i.test(payload.error)) {
-            throw new Error(payload.error);
-          }
-          if (response.status === 503 || response.status === 502 || response.status === 504) {
-            throw new Error(
-              'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
-            );
-          }
-          if (response.status === 429) {
-            throw new Error(
-              'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.'
-            );
-          }
-          throw new Error(
-            'No se pudo completar el análisis radiológico en este momento. Por favor, presiona Reintentar en unos segundos.'
-          );
-        }
-
-        if (!payload.report) {
-          throw new Error(
-            'El servidor de análisis devolvió una respuesta incompleta. Por favor, presiona Reintentar en unos segundos.'
-          );
-        }
+        setPhaseStatuses({
+          1: 'completed',
+          2: shouldRunPhase2 ? 'completed' : 'skipped',
+          3: 'completed',
+          4: 'completed',
+        });
 
         const nowLabel = new Date().toLocaleString('es-CL', {
           day: '2-digit',
@@ -345,7 +421,8 @@ export function App() {
           minute: '2-digit',
         });
 
-        setReport(payload.report);
+        setReport(phase4Payload.report);
+        setReportMeta(phase4Payload.meta ?? null);
         setReportTimestamp(nowLabel);
 
         const thumb = await createThumbnail(targetImages[0].dataUrl);
@@ -359,13 +436,15 @@ export function App() {
           label: studyLabel,
           projections: targetImages.map((i) => i.projection),
           context: targetContext,
-          report: payload.report,
+          report: phase4Payload.report,
+          meta: phase4Payload.meta,
           thumbnailDataUrl: thumb,
         };
 
         persistHistory([record, ...history]);
       } catch (err: unknown) {
         setReport(null);
+        setReportMeta(null);
         const rawErr = (err as Error)?.message || '';
         const looksTechnicalOrEnglish =
           /failed to fetch|networkerror|load failed|abort|timeout|503|unavailable|google api|unexpected token|json/i.test(
@@ -390,7 +469,7 @@ export function App() {
         setIsAnalyzing(false);
       }
     },
-    [history, persistHistory]
+    [history, persistHistory, postPhaseRequest]
   );
 
   const handleOpenHistoryStudy = (item: SavedStudyRecord) => {
@@ -406,6 +485,7 @@ export function App() {
       otrosDispositivos: item.context?.otrosDispositivos ?? '',
     });
     setReport(item.report);
+    setReportMeta(item.meta ?? null);
     setReportTimestamp(item.timestamp);
     if (item.thumbnailDataUrl) {
       const restoredImg: RadiographImage = {
@@ -600,28 +680,18 @@ export function App() {
               )}
 
               {isAnalyzing ? (
-                <section className="rounded-2xl border border-[#DCE5E1] dark:border-[#263732] bg-white dark:bg-[#141E1B] p-10 flex flex-col items-center justify-center text-center min-h-[520px]">
-                  <Loader2 className="w-8 h-8 text-[#146C53] dark:text-[#5DC9A3] animate-spin mb-4" />
-                  <h2 className="font-editorial text-lg font-semibold text-[#141E1B] dark:text-[#EDF3F1]">
-                    Realizando lectura radiológica sistemática
-                  </h2>
-                  <p className="text-xs text-[#5A6B64] dark:text-[#96ACA3] max-w-md mt-2 leading-relaxed">
-                    Integrando los antecedentes clínicos del recién nacido con la evaluación
-                    secuencial de proyecciones, dispositivos invasivos y hallazgos tóraco-abdominales.
-                  </p>
-                  <ol className="mt-6 w-full max-w-sm border-t border-[#E7EFEA] dark:border-[#22312C] pt-4 text-left space-y-2 text-xs text-[#465952] dark:text-[#9EB5AC]">
-                    <li>1. Calidad técnica, rotación, expansión pulmonar y artefactos</li>
-                    <li>2. Inventario y nivel anatómico de dispositivos invasivos</li>
-                    <li>3. Cardiomediastino, parénquima pulmonar, pleura y fugas aéreas</li>
-                    <li>4. Compartimento abdominal, marco óseo y correlación clínica</li>
-                  </ol>
-                </section>
+                <ReportProgressConsole
+                  currentPhase={currentPhase}
+                  phaseStatuses={phaseStatuses}
+                  hasPhase2Devices={hasPhase2Devices}
+                />
               ) : report ? (
                 <SystematicReportView
                   report={report}
                   context={context}
                   timestamp={reportTimestamp}
                   sourceImages={images}
+                  meta={reportMeta}
                 />
               ) : (
                 <section className="rounded-2xl border border-[#DCE5E1] dark:border-[#263732] bg-white dark:bg-[#141E1B] overflow-hidden">
