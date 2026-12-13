@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
   processAnalyzeRadiographRequest,
-  type PhasedAnalyzeRequestBody,
+  type MicroPhaseRequestBody,
 } from './netlify/functions/analyze-radiograph.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -33,7 +33,7 @@ async function startServer() {
   app.post('/api/analyze-radiograph', async (req, res) => {
     req.setTimeout(240_000);
     res.setTimeout(240_000);
-    const result = await processAnalyzeRadiographRequest(req.body as PhasedAnalyzeRequestBody);
+    const result = await processAnalyzeRadiographRequest(req.body as MicroPhaseRequestBody);
     res.status(result.statusCode).json(result.payload);
   });
 

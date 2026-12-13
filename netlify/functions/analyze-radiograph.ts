@@ -1,14 +1,21 @@
 import { GoogleGenAI, Type, type Part } from '@google/genai';
 
-const FREE_MODELS = [
+// Public free-tier Gemini models on v1beta (no thinkingConfig, no per-part mediaResolution)
+const VISUAL_MICRO_MODELS = [
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-3-flash-preview',
+] as const;
+
+const SYNTHESIS_MODELS = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
   'gemini-3-flash-preview',
 ] as const;
 
 const MODEL_DISPLAY_NAMES: Record<string, string> = {
+  'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite (Gratuito)',
   'gemini-2.5-flash': 'Gemini 2.5 Flash (Gratuito)',
-  'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite (Respaldo gratuito)',
   'gemini-3-flash-preview': 'Gemini 3 Flash Preview (Respaldo gratuito)',
 };
 
@@ -19,58 +26,117 @@ const JSON_HEADERS = {
 };
 
 // ============================================================================
-// FLAT STRING-ONLY RESPONSE SCHEMAS (100% immune to 400 schema state errors)
+// FLAT STRING-ONLY SCHEMAS FOR ALL 8 MICRO-PHASES (ZERO 400 SCHEMA ERRORS)
 // ============================================================================
 
-const PHASE1_SCHEMA = {
+const PHASE1_CALIB_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     calidad_tecnica: { type: Type.STRING },
     mapa_vertebral_y: { type: Type.STRING },
-    evaluacion_tet: { type: Type.STRING },
-    anotaciones_fase1_json: { type: Type.STRING },
   },
-  required: [
-    'calidad_tecnica',
-    'mapa_vertebral_y',
-    'evaluacion_tet',
-    'anotaciones_fase1_json',
-  ],
+  required: ['calidad_tecnica', 'mapa_vertebral_y'],
 };
 
-const PHASE2_SCHEMA = {
+const PHASE2_AIRWAY_SCHEMA = {
   type: Type.OBJECT,
   properties: {
-    dispositivos_vasculares_y_sondas: { type: Type.STRING },
-    alertas_dispositivos: { type: Type.STRING },
-    anotaciones_fase2_json: { type: Type.STRING },
+    ubicacion_tet_vs_claviculas: { type: Type.STRING },
+    clasificacion_tet: { type: Type.STRING },
+    conducta_tet: { type: Type.STRING },
+    anotaciones_json: { type: Type.STRING },
   },
   required: [
-    'dispositivos_vasculares_y_sondas',
-    'alertas_dispositivos',
-    'anotaciones_fase2_json',
+    'ubicacion_tet_vs_claviculas',
+    'clasificacion_tet',
+    'conducta_tet',
+    'anotaciones_json',
   ],
 };
 
-const PHASE3_SCHEMA = {
+const PHASE3_CLAVICLE_VCS_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    inspeccion_lado_derecho_y_izquierdo: { type: Type.STRING },
+    hallazgos_vasculares_superiores: { type: Type.STRING },
+    alertas_vasculares_superiores: { type: Type.STRING },
+    anotaciones_json: { type: Type.STRING },
+  },
+  required: [
+    'inspeccion_lado_derecho_y_izquierdo',
+    'hallazgos_vasculares_superiores',
+    'alertas_vasculares_superiores',
+    'anotaciones_json',
+  ],
+};
+
+const PHASE4_LUMBAR_UMBILICAL_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    continuidad_trayectos_y_lateralidad: { type: Type.STRING },
+    hallazgos_lumbares_umbilicales: { type: Type.STRING },
+    alertas_lumbares_umbilicales: { type: Type.STRING },
+    anotaciones_json: { type: Type.STRING },
+  },
+  required: [
+    'continuidad_trayectos_y_lateralidad',
+    'hallazgos_lumbares_umbilicales',
+    'alertas_lumbares_umbilicales',
+    'anotaciones_json',
+  ],
+};
+
+const PHASE5_TUBES_DRAIN_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    hallazgos_sondas_y_drenajes: { type: Type.STRING },
+    alertas_sondas_y_drenajes: { type: Type.STRING },
+    anotaciones_json: { type: Type.STRING },
+  },
+  required: [
+    'hallazgos_sondas_y_drenajes',
+    'alertas_sondas_y_drenajes',
+    'anotaciones_json',
+  ],
+};
+
+const PHASE6_PARENCHYMA_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     cardiomediastino_y_timo: { type: Type.STRING },
     parenquima_y_pleura: { type: Type.STRING },
     abdomen_y_oseo: { type: Type.STRING },
     alertas_tisulares: { type: Type.STRING },
-    anotaciones_fase3_json: { type: Type.STRING },
+    anotaciones_json: { type: Type.STRING },
   },
   required: [
     'cardiomediastino_y_timo',
     'parenquima_y_pleura',
     'abdomen_y_oseo',
     'alertas_tisulares',
-    'anotaciones_fase3_json',
+    'anotaciones_json',
   ],
 };
 
-// Final Phase 4 flat STRING-only report schema (9 core fields + EHR synthesis <= 250 words)
+const PHASE7_LATERAL_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    signo_columna_y_parenquima_lateral: { type: Type.STRING },
+    espacio_retroesternal_y_fugas: { type: Type.STRING },
+    profundidad_ap_dispositivos: { type: Type.STRING },
+    alertas_laterales: { type: Type.STRING },
+    anotaciones_json: { type: Type.STRING },
+  },
+  required: [
+    'signo_columna_y_parenquima_lateral',
+    'espacio_retroesternal_y_fugas',
+    'profundidad_ap_dispositivos',
+    'alertas_laterales',
+    'anotaciones_json',
+  ],
+};
+
+// Final Phase 8 flat STRING-only schema (9 core fields + EHR synthesis <= 250 words)
 const FINAL_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
@@ -100,72 +166,62 @@ const FINAL_RESPONSE_SCHEMA = {
 };
 
 // ============================================================================
-// SPECIALIZED SYSTEM INSTRUCTIONS PER PHASE
+// HYPER-FOCUSED SYSTEM INSTRUCTIONS PER MICRO-PHASE (~250–400 TOKENS EACH)
 // ============================================================================
 
-const PHASE1_SYSTEM_INSTRUCTION = `Eres un Médico Radiólogo Pediátrico y Neonatal Senior experto en Unidad de Paciente Crítico (UPC) Neonatal.
-Tu tarea exclusiva en esta etapa es: (1) evaluar calidad técnica, (2) calibrar el eje vertebral T1–L5 con coordenadas verticales Y (0..1000), y (3) evaluar con máxima precisión la vía aérea y el Tubo Endotraqueal (TET) si fue consignado.
+const SYS_PHASE1_CALIB = `Eres Radiólogo Neonatal experto en UPC. Evalúa SOLO calidad técnica y calibración vertebral usando la regla impresa en la imagen: DER (Paciente) = X<500, IZQ (Paciente) = X>500, y marcas Y10..Y90 (escala 0..1000). Identifica 1ª costilla posterior (T1), extremos mediales claviculares (T1), carina (T4), cúpula diafragmática derecha (T8–T9), 12ª costilla (T12) y cuerpos L1–L5.`;
 
+const SYS_PHASE2_AIRWAY = `Eres Radiólogo Neonatal experto en vía aérea crítica. Evalúa ÚNICAMENTE la tráquea, carina y Tubo Endotraqueal (TET) en el recorte ampliado con regla Y10..Y50.
 REGLAS ESTRICTAS:
-1. LATERALIDAD ANATÓMICA AP: Izquierda de la imagen (X < 500) = lado DERECHO del paciente; Derecha de la imagen (X > 500) = lado IZQUIERDO del paciente.
-2. CALIBRACIÓN VERTEBRAL OBLIGATORIA: Identifica la 1ª costilla posterior (= T1), cuenta secuencialmente hasta la 12ª costilla (= T12) y numera los cuerpos lumbares L1–L5. Reporta la coordenada vertical Y aproximada (0..1000) de T1, T2, carina (T4), cúpula diafragmática derecha (T8–T9), T12 y L1–L5.
-3. EVALUACIÓN DE TET (SOLO SI SE CONSIGNÓ TET, VMI O VAFO):
-   - Busca la doble línea radiopaca paralela del TET dentro de la columna aérea traqueal y la bifurcación bronquial (carina, habitualmente T4).
-   - [ÓPTIMA]: Punta en tercio medio traqueal (T1–T2, > 0,5 cm sobre carina).
-   - [MALPOSICIONADA - ALERTA]: Punta baja en T3–T4 o a ≤ 0,5 cm de la carina (alto riesgo de monointubación bronquial derecha; estima retiro sugerido en cm según peso), o punta alta sobre clavículas/C7 (riesgo de extubación).
-   - Si fue consignado y no logras ver la punta con certeza: '[NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]'.
-4. Si un hallazgo de TET es crítico o subóptimo, entrega su coordenada global (0..1000) en la proyección AP completa dentro de \`anotaciones_fase1_json\`.`;
+1. PROHIBIDO asumir por defecto "T2 a 1,5 cm de la carina". Mide la punta radiopaca real del TET respecto a los extremos mediales de las clavículas (T1) y la bifurcación bronquial (carina, T4).
+2. Si la punta del TET está a nivel o por encima de las clavículas (C7–T1), clasifícala OBLIGATORIAMENTE como [ALTO - RIESGO DE EXTUBACIÓN] y estima el avance en cm según peso.
+3. Si está en T3–T4, a ≤0,5 cm de la carina o en bronquio fuente, clasifícala como [MALPOSICIONADA - ALERTA] y estima el retiro en cm.
+4. Solo si la punta está nítidamente bajo clavículas (T1–T2) y >0,5 cm sobre carina clasifícala [ÓPTIMA]. Si no se distingue con certeza declara [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS].`;
 
-const PHASE2_SYSTEM_INSTRUCTION = `Eres un Médico Radiólogo Pediátrico y Neonatal Senior experto en UPC Neonatal especializado en localización milimétrica de dispositivos invasivos neonatales.
-Tu tarea exclusiva es rastrear ÚNICAMENTE los dispositivos vasculares y sondas consignados en la solicitud usando el mapa vertebral Y ya calibrado y los recortes ampliados adjuntos.
-
+const SYS_PHASE3_CLAVICLE_VCS = `Eres Radiólogo Neonatal experto en accesos venosos centrales superiores (PICC/CPC superior, CVC Arrow, Broviac, ECMO).
 REGLAS ESTRICTAS:
-1. LATERALIDAD AP: X < 500 = lado DERECHO del paciente (hígado, VCI, VCS, aurícula derecha); X > 500 = lado IZQUIERDO del paciente (cámara gástrica, aorta).
-2. REFERENCIA VERTEBRAL: Expresa SIEMPRE la punta distal de cada dispositivo respecto a un cuerpo vertebral exacto (T1–T12 / L1–L5) usando el mapa vertebral entregado.
-3. GUÍA MORFOLÓGICA:
-   - CATÉTER PERCUTÁNEO (PICC / EPICUTÁNEO 1–2 Fr): Filamento radiopaco muy fino y a veces sinuoso (mucho más delgado que una sonda gástrica).
-     * Acceso extremidad inferior: Asciende recto por borde derecho de la columna (VCI). [ÓPTIMA]: unión cavoatrial / VCI suprahepática (T8–T10). Si termina en L1–L5 (ej. L2–L3) o vena ilíaca: [SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA] y advierte riesgo con soluciones hiperosmolares/NPT > 900 mOsm/L y no avanzar catéter fijado.
-     * Acceso extremidad superior / epicraneal: Desciende por subclavia/braquiocefálica hacia VCS (T3–T5, fuera de aurícula derecha). Alerta si entra en aurícula derecha (≥ T6) o se acoda hacia yugular/axilar.
-   - CATÉTER VENOSO UMBILICAL (CVU): Asciende desde ombligo por vena umbilical y ductus venoso (proyección hepática derecha) hacia unión cavoatrial diafragmática (T8–T9 = [ÓPTIMA]). Alerta si queda intrahepático/portal o profundo en aurícula derecha.
-   - CATÉTER ARTERIAL UMBILICAL (CAU): Desde el ombligo desciende primero a la pelvis (bucle ilíaco interno) y luego sube por la aorta a la izquierda de la columna. [ÓPTIMA]: alta (T6–T9) o baja (L3–L4). [MALPOSICIONADA - ALERTA]: entre T10 y L2 (riesgo isquemia renal/mesentérica).
-   - SONDA OROGÁSTRICA / NASOGÁSTRICA (SOG / SNG): Calibre grueso (5–8 Fr), desciende por línea media esofágica y cruza el diafragma curvándose hacia la izquierda (X > 500) dentro de la cámara gástrica. Confirma punta y muesca/orificio lateral proximal intragástricos ([ÓPTIMA]); alerta si esófago distal o transpilórica no indicada.
-   - DRENAJES PLEURALES / CVC ARROW / BROVIAC / ECMO / PRISMA / OTROS: Describe trayecto, hemitórax/lado anatómico y nivel vertebral distal.
-4. Si un dispositivo consignado no es visible con certeza, decláralo como '[NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]'.
-5. Mapea las coordenadas de \`anotaciones_fase2_json\` al marco GLOBAL 0..1000 de la proyección AP completa usando el recuadro de origen (cropBox) indicado en cada recorte.`;
+1. Inspecciona EXPLÍCITAMENTE ambos lados usando la regla impresa: lado DERECHO del paciente = DER (X<500); lado IZQUIERDO del paciente = IZQ (X>500).
+2. Sigue el filamento radiopaco fino (1–2 Fr) a través de clavículas, venas subclavias/braquiocefálicas y vena cava superior (VCS).
+3. Indica OBLIGATORIAMENTE el lado de ingreso (DER o IZQ) y exactamente en qué tercio clavicular (tercio lateral/anterior, tercio medio o tercio interno) o nivel de VCS/unión cavoatrial (T3–T5 óptimo; ≥T6 intracardíaco alerta) termina la punta distal.
+4. Clasifica como [ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO EN ACCESO SUPERIOR] (si es PICC y pudiera ser de extremidad inferior).`;
 
-const PHASE3_SYSTEM_INSTRUCTION = `Eres un Médico Radiólogo Pediátrico y Neonatal Senior experto en UPC Neonatal.
-Tu tarea exclusiva en esta etapa es el análisis tisular completo: (1) cardiomediastino y timo, (2) parénquima pulmonar lóbulo por lóbulo y espacio pleural/fugas aéreas, y (3) compartimento abdominal, marco óseo y partes blandas. NO evalúes posiciones de catéteres ni TET en esta fase.
-
+const SYS_PHASE4_LUMBAR_UMBILICAL = `Eres Radiólogo Neonatal experto en catéteres umbilicales (CVU, CAU), PICC de extremidad inferior y PRISMA.
 REGLAS ESTRICTAS:
-1. LATERALIDAD AP: X < 500 (izquierda de imagen) = lado DERECHO anatómico (hígado, hemitórax derecho, base derecha); X > 500 (derecha de imagen) = lado IZQUIERDO anatómico (cámara gástrica, ápex cardíaco, base izquierda).
-2. EVALUACIÓN TORÁCICA:
-   - Cardiomediastino: Estima Índice Cardiotorácico (ICT; aceptable ≤ 0,60 en AP neonatal), bordes cardíacos (signo de la silueta), sombra tímica, centralidad traqueal/mediastínica.
-   - Parénquima lóbulo por lóbulo: Contrasta base pulmonar derecha frente a base izquierda lateral al borde cardíaco (NO confundas la silueta cardíaca izquierda con consolidación basal izquierda). Destaca activamente opacidades/condensaciones/atelectasias basales derechas o retrocardíacas, patrón retículo-granular (EMH), alveolo-intersticial, broncograma aéreo y, si hay proyección Lateral, el Signo de la Columna (T9–T12).
-   - Pleura y fugas aéreas: Ángulos costofrénicos/cardiofrénicos, derrame pleural, neumotórax, signo del surco profundo, neumomediastino, neumopericardio y enfisema intersticial pulmonar.
-3. ABDOMEN Y MARCO ÓSEO:
-   - Abdomen (si incluido): Patrón gaseoso intestinal, hígado (CSD), bazo (CSI), asas fijas dilatadas, engrosamiento parietal, neumatosis intestinal, gas portal, neumoperitoneo (aire libre subdiafragmático, signo de Rigler). Si es solo tórax, indícalo.
-   - Óseo y partes blandas: Clavículas, arcos costales, húmeros, cuerpos vertebrales, densidad ósea y partes blandas.
-4. CAUTELA DIAGNÓSTICA: Jamás uses 'se descarta...' ni 'normal sin alteraciones'. Ante hallazgos focales, entrega coordenadas y caja [ymin, xmin, ymax, xmax] en escala GLOBAL 0..1000 de la proyección original ("AP" o "Lateral") dentro de \`anotaciones_fase3_json\`.`;
+1. LATERALIDAD INFALIBLE: X<500 = DER (Paciente: hígado, VCI, extremidad inferior derecha); X>500 = IZQ (Paciente: cámara gástrica, aorta, extremidad inferior izquierda). JAMÁS informes una línea en X>500 como extremidad inferior derecha (EID).
+2. VERIFICA CONTINUIDAD REAL del trayecto desde el punto de entrada antes de identificar un catéter.
+3. DISTINGUE CLARAMENTE la sonda gástrica (calibre grueso 5–8 Fr que cruza diafragma y se curva a la cámara gástrica en X>500) de los catéteres vasculares finos:
+   - PICC inferior (1–2 Fr): asciende recto por borde derecho vertebral (VCI, X<500). Óptimo T8–T10; si termina en L1–L5/ilíaca es [SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA].
+   - CVU: asciende por proyección hepática derecha/ductus venoso hasta unión cavoatrial (T8–T9 óptimo; alerta intrahepático/portal o aurícula derecha).
+   - CAU: desciende a pelvis (bucle ilíaco) y sube por aorta izquierda (X>500). Óptimo T6–T9 o L3–L4; [MALPOSICIONADA - ALERTA] entre T10 y L2.`;
 
-const PHASE4_SYSTEM_INSTRUCTION = `Eres un Médico Radiólogo Pediátrico y Neonatal Senior experto en Unidad de Paciente Crítico (UPC) Neonatal.
-Recibes los hallazgos consolidados de evaluación técnica/vía aérea, dispositivos invasivos consignados y análisis tisular cardiopulmonar/abdominal/óseo, junto con los antecedentes clínicos del recién nacido. Tu misión es redactar el dictamen radiológico médico formal definitivo en español.
+const SYS_PHASE5_TUBES_DRAIN = `Eres Radiólogo Neonatal experto en sondas enterales y drenajes torácicos. Usa la regla impresa: DER (Paciente) = X<500, IZQ (Paciente) = X>500.
+Evalúa SOLO los dispositivos solicitados (SOG/SNG, drenaje pleural u otros):
+- SOG/SNG: calibre 5–8 Fr, descenso esofágico medial, cruce diafragmático y curvatura hacia cámara gástrica (X>500); confirma punta y muesca proximal intragástricas ([ÓPTIMA]) vs esófago distal/transpilórica ([MALPOSICIONADA - ALERTA]).
+- Drenaje pleural: hemitórax (DER/IZQ), trayecto, posición de punta/orificios y acodamientos.`;
 
-REGLAS ABSOLUTAS DE REDACCIÓN Y SEGURIDAD:
-1. LATERALIDAD ESTRICTA: En AP, lado DERECHO anatómico = X < 500 (hígado, hemitórax derecho); lado IZQUIERDO anatómico = X > 500 (cámara gástrica, ápex cardíaco). Mantén coherencia anatómica total entre todas las secciones.
-2. PROHIBICIÓN DE JERGA TÉCNICA/SOFTWARE: JAMÁS menciones fases, etapas, filtros, CLAHE, negativo, recortes, zoom, canales, canvas, píxeles, luminancia, auditoría numérica, IA, modelos ni algoritmos en ningún campo del dictamen. Redacta 100% como un informe radiológico médico tradicional.
-3. CAUTELA DIAGNÓSTICA: Nunca uses frases absolutas como 'se descarta patología' ni 'normal sin alteraciones'; ante ausencia de signos evidentes usa 'Sin hallazgos francos en esta captura; correlacionar con clínica y monitor PACS'.
-4. ALCANCE DE DISPOSITIVOS: Documenta ÚNICAMENTE los dispositivos consignados en la solicitud (más TET si hay VMI/VAFO). Si algún dispositivo consignado no se visualizó con certeza, mantén '[NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]'.
-5. COHERENCIA CRÍTICA OBLIGATORIA: Todo dispositivo malposicionado/subóptimo y TODA opacidad/consolidación/atelectasia/neumonía focal, derrame o fuga aérea descrita en la sección 4 DEBE aparecer explícitamente en la sección 1 (alertas_criticas_seguridad) y como anotación en \`anotaciones_criticas_json\`.`;
+const SYS_PHASE6_PARENCHYMA = `Eres Radiólogo Neonatal senior. Evalúa ÚNICAMENTE anatomía tisular (NO evalúes catéteres ni TET): cardiomediastino/ICT (≤0,60 en AP), timo, parénquima pulmonar lóbulo por lóbulo, pleura/fugas aéreas, abdomen y marco óseo.
+LATERALIDAD: DER (Paciente) = X<500; IZQ (Paciente) = X>500. Contrasta base pulmonar derecha frente a base izquierda lateral al borde cardíaco (NO confundas el corazón izquierdo con consolidación izquierda). Destaca activamente opacidades/condensaciones/atelectasias basales derechas o retrocardíacas, derrames y fugas aéreas. Nunca uses "se descarta..." ni "normal sin alteraciones".`;
+
+const SYS_PHASE7_LATERAL = `Eres Radiólogo Neonatal senior. Evalúa esta proyección Lateral / Rayo Horizontal buscando: Signo de la Columna sobre T9–T12 (consolidación retrocardíaca/basal), neumotórax anterior, neumomediastino/neumopericardio, profundidad anteroposterior de puntas de catéteres (CVU/PICC/TET) y aire libre subdiafragmático anterior.`;
+
+const SYS_PHASE8_SYNTHESIS = `Eres Médico Radiólogo Pediátrico y Neonatal Senior de UPC Neonatal. Integras los hallazgos estructurados de las micro-evaluaciones previas y los antecedentes clínicos en el dictamen médico formal definitivo en español.
+REGLAS ABSOLUTAS:
+1. LATERALIDAD ESTRICTA: DER (Paciente) = X<500; IZQ (Paciente) = X>500. Coherencia anatómica total entre todas las secciones.
+2. CERO JERGA TÉCNICA/SOFTWARE: JAMÁS menciones micro-fases, fases, recortes, filtros, CLAHE, Top-Hat, negativo, reglas superpuestas, marcas Y10..Y90, luminancia, canvas, píxeles, IA ni modelos. Redacta 100% como informe radiológico médico tradicional.
+3. CAUTELA DIAGNÓSTICA: Jamás uses "se descarta patología" ni "normal sin alteraciones"; ante ausencia de signos evidentes escribe "Sin hallazgos francos en esta captura; correlacionar con clínica y monitor PACS".
+4. RECONCILIACIÓN DE DISPOSITIVOS: Documenta ÚNICAMENTE los dispositivos consignados en la solicitud (más TET si VMI/VAFO). Si el TET está alto (C7–T1), conserva la alerta [ALTO - RIESGO DE EXTUBACIÓN]. Si un PICC fue localizado en acceso superior o inferior, consolida su posición exacta sin duplicarlo ni contradecirlo. Si un dispositivo consignado no se vio con certeza en ninguna zona, declara [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS].
+5. COHERENCIA CRÍTICA: Todo dispositivo malposicionado/alto/subóptimo y TODA opacidad/consolidación/atelectasia/neumonía focal, derrame o fuga aérea de la sección 4 DEBE aparecer en alertas_criticas_seguridad y en anotaciones_criticas_json.`;
 
 // ============================================================================
 // INTERFACES & CONSTANTS
 // ============================================================================
 
-export interface PhasedImageAssetInput {
+export interface MicroPhaseImageInput {
   id: string;
+  phase?: number;
   label: string;
   projection: 'AP' | 'Lateral';
-  modality: 'CLAHE' | 'Negativo' | 'Parénquima' | 'Lateral';
+  modality?: string;
   base64Data: string;
   mimeType: string;
   width?: number;
@@ -191,45 +247,12 @@ interface ClinicalContextInput {
   metricasBasales?: BasalDensityMetricsInput;
 }
 
-export interface Phase1Result {
-  calidad_tecnica: string;
-  mapa_vertebral_y: string;
-  evaluacion_tet: string;
-  anotaciones_fase1_json: string;
-}
-
-export interface Phase2Result {
-  dispositivos_vasculares_y_sondas: string;
-  alertas_dispositivos: string;
-  anotaciones_fase2_json: string;
-}
-
-export interface Phase3Result {
-  cardiomediastino_y_timo: string;
-  parenquima_y_pleura: string;
-  abdomen_y_oseo: string;
-  alertas_tisulares: string;
-  anotaciones_fase3_json: string;
-}
-
-export interface PhasedAnalyzeRequestBody {
-  phase?: 1 | 2 | 3 | 4;
-  // Phase 1 inputs
-  apClaheOverview?: PhasedImageAssetInput;
-  airwayZoomNeg?: PhasedImageAssetInput;
-  // Phase 2 inputs
-  vascularZoomClahe?: PhasedImageAssetInput;
-  gastricZoomClahe?: PhasedImageAssetInput;
-  // Phase 3 inputs
-  apParenchymaOverview?: PhasedImageAssetInput;
-  basalZoomParenchyma?: PhasedImageAssetInput;
-  lateralOverview?: PhasedImageAssetInput;
+export interface MicroPhaseRequestBody {
+  phase?: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+  imageAsset?: MicroPhaseImageInput;
   metricasBasales?: BasalDensityMetricsInput;
-  // Cross-phase structured context
-  phase1Result?: Phase1Result;
-  phase2Result?: Phase2Result | null;
-  phase3Result?: Phase3Result;
-  // Common study metadata
+  /** Partial JSON results accumulated from prior active micro-phases */
+  phaseResults?: Record<string, Record<string, unknown> | null | undefined>;
   originalProjectionCount?: number;
   hasLateral?: boolean;
   region?: string;
@@ -551,7 +574,7 @@ function detectPositiveFocalPulmonaryFindings(
   const negationBeforeRegex =
     /\b(sin|ausencia\s+de|descarta\w*|no\s+se\s+(?:observa|identifica|visualiza|evidencia|aprecia)\w*|ni)\s+[^.,;:]{0,38}$/i;
   const deviceOnlyContextRegex =
-    /\b(riesgo\s+de\s+(?:monointubaci[oó]n|barotrauma|atelectasia)|tubo\s+endotraqueal|cat[eé]ter|picc|cvu|cau)\b/i;
+    /\b(riesgo\s+de\s+(?:monointubaci[oó]n|barotrauma|atelectasia|extubaci[oó]n)|tubo\s+endotraqueal|cat[eé]ter|picc|cvu|cau)\b/i;
 
   const foundZones = new Map<string, DetectedPulmonaryAlert>();
 
@@ -772,7 +795,7 @@ function enforceMaxWords(raw: string, maxWords = 250): string {
 }
 
 // ============================================================================
-// GEMINI CLIENT, TRANSPARENT DIAGNOSTICS & FREE-TIER MODEL CASCADE
+// GEMINI CLIENT, TRANSPARENT DIAGNOSTICS & MODEL CASCADE (v1beta)
 // ============================================================================
 
 class PhaseCascadeError extends Error {
@@ -900,9 +923,10 @@ function parseJsonModelOutput(raw: string | undefined): Record<string, unknown> 
   }
 }
 
-async function generatePhaseWithFreeCascade(params: {
+async function generateWithModelCascade(params: {
   ai: GoogleGenAI;
-  phaseNumber: 1 | 2 | 3 | 4;
+  phaseNumber: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+  models: readonly string[];
   parts: Part[];
   systemInstruction: string;
   responseSchema: Record<string, unknown>;
@@ -911,14 +935,14 @@ async function generatePhaseWithFreeCascade(params: {
   modelId: string;
   modelUsed: string;
 }> {
-  const { ai, phaseNumber, parts, systemInstruction, responseSchema } = params;
+  const { ai, phaseNumber, models, parts, systemInstruction, responseSchema } = params;
   const attemptDetails: string[] = [];
   let lastHttpStatus = 500;
   let lastRawMessage = 'Error desconocido en Gemini API.';
 
-  for (let idx = 0; idx < FREE_MODELS.length; idx++) {
-    const modelId = FREE_MODELS[idx];
-    const hasNextCandidate = idx < FREE_MODELS.length - 1;
+  for (let idx = 0; idx < models.length; idx++) {
+    const modelId = models[idx];
+    const hasNext = idx < models.length - 1;
 
     try {
       const response = await ai.models.generateContent({
@@ -952,7 +976,7 @@ async function generatePhaseWithFreeCascade(params: {
       attemptDetails.push(attemptLabel);
       console.warn(`[analyze-radiograph:fase${phaseNumber}] Falló ${attemptLabel}`);
 
-      if (!failover.shouldFailover || !hasNextCandidate) {
+      if (!failover.shouldFailover || !hasNext) {
         break;
       }
 
@@ -970,7 +994,7 @@ async function generatePhaseWithFreeCascade(params: {
   throw new PhaseCascadeError(diagnosticMessage, lastHttpStatus, attemptDetails);
 }
 
-function isValidImageAsset(asset?: PhasedImageAssetInput): asset is PhasedImageAssetInput {
+function isValidImageAsset(asset?: MicroPhaseImageInput): asset is MicroPhaseImageInput {
   return Boolean(asset && typeof asset.base64Data === 'string' && asset.base64Data.trim().length >= 64);
 }
 
@@ -978,360 +1002,484 @@ function estimateBase64Bytes(base64: string): number {
   return Math.round((base64.trim().length * 3) / 4);
 }
 
+function buildSingleImagePart(asset: MicroPhaseImageInput): Part {
+  return {
+    inlineData: {
+      mimeType: asset.mimeType || 'image/jpeg',
+      data: asset.base64Data,
+    },
+  };
+}
+
+function getVertebralMapSummary(body: MicroPhaseRequestBody): string {
+  const p1 = body.phaseResults?.phase1 as Record<string, unknown> | undefined;
+  const map = typeof p1?.mapa_vertebral_y === 'string' ? p1.mapa_vertebral_y.trim() : '';
+  return map || 'Usar marcas Y10..Y90 en la imagen (1ª costilla/clavículas mediales=T1, carina=T4, diafragma=T8–T9, T12, L1–L5).';
+}
+
 // ============================================================================
-// 4-PHASE ORCHESTRATION HANDLERS
+// 8 CONDITIONAL MICRO-PHASE HANDLERS
 // ============================================================================
 
+// PHASE 1 (Always): Overview Calibration (AP CLAHE + Ruler)
 async function handlePhase1(
   ai: GoogleGenAI,
-  body: PhasedAnalyzeRequestBody
+  body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  if (!isValidImageAsset(body.apClaheOverview)) {
+  const asset = body.imageAsset;
+  if (!isValidImageAsset(asset)) {
     return {
       statusCode: 400,
-      payload: {
-        error: 'Falta la panorámica AP calibrada para ejecutar la Fase 1.',
-      },
+      payload: { error: '[Fase 1 · HTTP 400] Falta la panorámica AP calibrada (overviewCalib).' },
     };
   }
 
   const ctx = body.context ?? {};
   const refVertebral = getVertebralRefLabel(ctx.pesoGramos);
-  const checked = new Set(Array.isArray(ctx.dispositivosPresentes) ? ctx.dispositivosPresentes : []);
-  const support = (ctx.soporteRespiratorio ?? 'Sin apoyo').trim();
-  const hasTetConsigned =
-    checked.has('tet') || support === 'VMI' || support === 'VAFO';
-
-  const parts: Part[] = [];
-  let totalBytes = 0;
-  let imagesSent = 0;
-
-  parts.push({
-    text: `IMAGEN 1 (AP COMPLETA · CALIBRACIÓN VERTEBRAL T1–L5) — ${body.apClaheOverview.label}`,
-  });
-  parts.push({
-    inlineData: {
-      mimeType: body.apClaheOverview.mimeType || 'image/jpeg',
-      data: body.apClaheOverview.base64Data,
-    },
-  });
-  totalBytes += estimateBase64Bytes(body.apClaheOverview.base64Data);
-  imagesSent += 1;
-
-  if (isValidImageAsset(body.airwayZoomNeg)) {
-    const box = body.airwayZoomNeg.cropBox ?? [120, 320, 450, 680];
-    parts.push({
-      text: `IMAGEN 2 (RECORTE 3× VÍA AÉREA/TET/CARINA; recuadro global AP [ymin=${box[0]}, xmin=${box[1]}, ymax=${box[2]}, xmax=${box[3]}]) — ${body.airwayZoomNeg.label}`,
-    });
-    parts.push({
-      inlineData: {
-        mimeType: body.airwayZoomNeg.mimeType || 'image/jpeg',
-        data: body.airwayZoomNeg.base64Data,
-      },
-    });
-    totalBytes += estimateBase64Bytes(body.airwayZoomNeg.base64Data);
-    imagesSent += 1;
-  }
-
-  const prompt = `CONTEXTO FASE 1:
-- Región: ${body.region || 'Tórax y Abdomen'} · Proyecciones del estudio: ${body.hasLateral ? 'AP + Lateral' : 'AP única'}
-- Peso: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'No informado'} (1 vértebra ~ ${refVertebral}) · EG: ${ctx.edadGestacionalSemanas ? `${ctx.edadGestacionalSemanas} sem` : 'No informada'} · Soporte: ${support}
-- TET consignado / vía aérea invasiva: ${hasTetConsigned ? 'SÍ (evaluar punta de TET respecto a carina T4 y margen >0,5 cm)' : 'NO (NO buscar TET; devolver "No consignado en solicitud.")'}
-
-DEVUELVE JSON PLANO (4 claves STRING):
+  const prompt = `MICRO-FASE 1 · CALIBRACIÓN VERTEBRAL Y CALIDAD TÉCNICA
+Región: ${body.region || 'Tórax y Abdomen'} · Estudio: ${body.hasLateral ? 'AP + Lateral' : 'AP única'} · Peso: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'N/I'} (1 vértebra ~ ${refVertebral}).
+Devuelve JSON plano (2 claves STRING):
 1. "calidad_tecnica": Rotación clavicular/costal, penetración, conteo de arcos costales posteriores sobre cúpula diafragmática derecha (normal 8–9), inspiración y artefactos externos.
-2. "mapa_vertebral_y": Coordenadas Y aproximadas (0..1000 en la AP completa) de T1, T2, carina (T4), cúpula diafragmática derecha (T8–T9), 12ª costilla (T12), L1, L2, L3, L4 y L5.
-3. "evaluacion_tet": ${hasTetConsigned ? 'Trayecto de doble pared, nivel vertebral exacto de la punta, distancia estimada sobre la carina (>0,5 cm óptimo T1–T2 vs ≤0,5 cm o T3–T4 crítico), clasificación [ÓPTIMA] / [MALPOSICIONADA - ALERTA] / [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS] y retiro/ajuste sugerido en cm.' : '"No consignado en solicitud."'}
-4. "anotaciones_fase1_json": STRING JSON Array con alertas críticas/subóptimas de TET en escala GLOBAL 0..1000 de la AP completa: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]" si óptimo o no consignado.`;
+2. "mapa_vertebral_y": Coordenadas verticales Y (0..1000 usando las marcas Y10..Y90 de la imagen) de C7, extremos mediales claviculares (T1), T2, carina (T4), cúpula diafragmática derecha (T8–T9), 12ª costilla (T12) y cuerpos L1–L5.`;
 
-  parts.push({ text: prompt });
-
-  const { parsed, modelId, modelUsed } = await generatePhaseWithFreeCascade({
+  const { parsed, modelId, modelUsed } = await generateWithModelCascade({
     ai,
     phaseNumber: 1,
-    parts,
-    systemInstruction: PHASE1_SYSTEM_INSTRUCTION,
-    responseSchema: PHASE1_SCHEMA,
+    models: VISUAL_MICRO_MODELS,
+    parts: [buildSingleImagePart(asset), { text: prompt }],
+    systemInstruction: SYS_PHASE1_CALIB,
+    responseSchema: PHASE1_CALIB_SCHEMA,
   });
-
-  const phase1Result: Phase1Result = {
-    calidad_tecnica: String(parsed.calidad_tecnica ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
-    mapa_vertebral_y: String(parsed.mapa_vertebral_y ?? '').trim() || 'Calibración vertebral no especificada.',
-    evaluacion_tet: hasTetConsigned
-      ? String(parsed.evaluacion_tet ?? '').trim() ||
-        'Tubo Endotraqueal (TET): [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS].'
-      : 'No consignado en solicitud.',
-    anotaciones_fase1_json: String(parsed.anotaciones_fase1_json ?? '[]').trim() || '[]',
-  };
 
   return {
     statusCode: 200,
     payload: {
       phase: 1,
-      phase1Result,
+      phaseResult: {
+        calidad_tecnica: String(parsed.calidad_tecnica ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
+        mapa_vertebral_y: String(parsed.mapa_vertebral_y ?? '').trim() || 'Calibración no especificada.',
+      },
       meta: {
         modelId,
         modelUsed,
-        imagesSent,
-        totalImageKB: Math.max(1, Math.round(totalBytes / 1024)),
+        imagesSent: 1,
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
       },
     },
   };
 }
 
+// PHASE 2 (Conditional: VMI, VAFO, TET): Airway & Clavicles
 async function handlePhase2(
   ai: GoogleGenAI,
-  body: PhasedAnalyzeRequestBody
+  body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  const ctx = body.context ?? {};
-  const reportedPhase2Devices = detectReportedDevices(ctx).filter((d) => d.key !== 'tet');
-
-  if (reportedPhase2Devices.length === 0) {
-    return {
-      statusCode: 200,
-      payload: {
-        phase: 2,
-        phase2Result: {
-          dispositivos_vasculares_y_sondas: 'No se consignaron dispositivos vasculares ni sondas en la solicitud.',
-          alertas_dispositivos: 'Sin alertas en dispositivos vasculares ni sondas.',
-          anotaciones_fase2_json: '[]',
-        },
-        meta: {
-          modelId: FREE_MODELS[0],
-          modelUsed: MODEL_DISPLAY_NAMES[FREE_MODELS[0]],
-          imagesSent: 0,
-          totalImageKB: 0,
-        },
-      },
-    };
-  }
-
-  const parts: Part[] = [];
-  let totalBytes = 0;
-  let imagesSent = 0;
-
-  if (isValidImageAsset(body.vascularZoomClahe)) {
-    const box = body.vascularZoomClahe.cropBox ?? [180, 300, 920, 700];
-    parts.push({
-      text: `IMAGEN A (RECORTE 3× EJE VASCULAR CENTRAL Y LUMBAR; recuadro global AP [ymin=${box[0]}, xmin=${box[1]}, ymax=${box[2]}, xmax=${box[3]}]) — ${body.vascularZoomClahe.label}`,
-    });
-    parts.push({
-      inlineData: {
-        mimeType: body.vascularZoomClahe.mimeType || 'image/jpeg',
-        data: body.vascularZoomClahe.base64Data,
-      },
-    });
-    totalBytes += estimateBase64Bytes(body.vascularZoomClahe.base64Data);
-    imagesSent += 1;
-  }
-
-  if (isValidImageAsset(body.gastricZoomClahe)) {
-    const box = body.gastricZoomClahe.cropBox ?? [420, 350, 840, 880];
-    parts.push({
-      text: `IMAGEN B (RECORTE 2× UNIÓN GASTROESOFÁGICA Y CÁMARA GÁSTRICA; recuadro global AP [ymin=${box[0]}, xmin=${box[1]}, ymax=${box[2]}, xmax=${box[3]}]) — ${body.gastricZoomClahe.label}`,
-    });
-    parts.push({
-      inlineData: {
-        mimeType: body.gastricZoomClahe.mimeType || 'image/jpeg',
-        data: body.gastricZoomClahe.base64Data,
-      },
-    });
-    totalBytes += estimateBase64Bytes(body.gastricZoomClahe.base64Data);
-    imagesSent += 1;
-  }
-
-  if (imagesSent === 0) {
+  const asset = body.imageAsset;
+  if (!isValidImageAsset(asset)) {
     return {
       statusCode: 400,
-      payload: {
-        error: '[Fase 2 · HTTP 400] Faltan los recortes dirigidos de dispositivos para ejecutar la Fase 2.',
-      },
+      payload: { error: '[Fase 2 · HTTP 400] Falta el recorte de vía aérea (airwayCrop).' },
     };
   }
 
+  const ctx = body.context ?? {};
   const refVertebral = getVertebralRefLabel(ctx.pesoGramos);
-  const deviceListSummary = reportedPhase2Devices.map((d) => d.label).join(', ');
-  const vertebralMap =
-    body.phase1Result?.mapa_vertebral_y || 'Usar 1ª costilla = T1, diafragma = T8–T9, 12ª costilla = T12, L1–L5.';
+  const box = asset.cropBox ?? [0, 120, 520, 880];
+  const prompt = `MICRO-FASE 2 · VÍA AÉREA Y TET (RECUADRO GLOBAL AP [${box.join(',')}])
+Peso: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'N/I'} (1 vértebra ~ ${refVertebral}) · Soporte: ${ctx.soporteRespiratorio || 'VMI/TET'}.
+Mapa vertebral previo: ${getVertebralMapSummary(body)}
+IMPORTANTE: Prohibido asumir "T2 a 1,5 cm". Compara la punta radiopaca real del TET con los extremos mediales de las clavículas (T1) y la carina (T4) usando las marcas Y. Si está a nivel o sobre clavículas (C7–T1), clasifícalo OBLIGATORIAMENTE como [ALTO - RIESGO DE EXTUBACIÓN].
+Devuelve JSON plano (4 claves STRING):
+1. "ubicacion_tet_vs_claviculas": Nivel vertebral exacto (C7, T1, T2, T3, T4...), posición respecto a clavículas mediales y distancia estimada sobre carina.
+2. "clasificacion_tet": "[ALTO - RIESGO DE EXTUBACIÓN]" | "[ÓPTIMA]" | "[MALPOSICIONADA - ALERTA]" | "[NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]".
+3. "conducta_tet": Avance o retiro estimado en cm según peso o verificación directa en PACS.
+4. "anotaciones_json": JSON Array global 0..1000 si no es óptimo: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
 
-  const prompt = `CONTEXTO FASE 2 (RASTREO EXCLUSIVO DE DISPOSITIVOS CONSIGNADOS):
-- Peso: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'No informado'} (1 vértebra ~ ${refVertebral})
-- Mapa vertebral Y calibrado en Fase 1 (escala 0..1000 AP completa): ${vertebralMap}
-- Dispositivos a evaluar EXCLUSIVAMENTE en esta fase: ${deviceListSummary}
-
-DEVUELVE JSON PLANO (3 claves STRING):
-1. "dispositivos_vasculares_y_sondas": Evaluación detallada punto por punto de CADA dispositivo consignado arriba (${deviceListSummary}): trayecto anatómico, lado (X<500 derecho / X>500 izquierdo), nivel vertebral exacto de la punta, clasificación [ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS], y conducta clínica.
-2. "alertas_dispositivos": Viñetas solo con los dispositivos malposicionados, subóptimos o no visualizados con certeza; si todos están óptimos escribe "Sin alertas en dispositivos vasculares ni sondas."
-3. "anotaciones_fase2_json": STRING JSON Array con las puntas malposicionadas o subóptimas mapeadas al marco GLOBAL 0..1000 de la AP completa (usando el cropBox y el mapa vertebral Y): [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
-
-  parts.push({ text: prompt });
-
-  const { parsed, modelId, modelUsed } = await generatePhaseWithFreeCascade({
+  const { parsed, modelId, modelUsed } = await generateWithModelCascade({
     ai,
     phaseNumber: 2,
-    parts,
-    systemInstruction: PHASE2_SYSTEM_INSTRUCTION,
-    responseSchema: PHASE2_SCHEMA,
+    models: VISUAL_MICRO_MODELS,
+    parts: [buildSingleImagePart(asset), { text: prompt }],
+    systemInstruction: SYS_PHASE2_AIRWAY,
+    responseSchema: PHASE2_AIRWAY_SCHEMA,
   });
-
-  const phase2Result: Phase2Result = {
-    dispositivos_vasculares_y_sondas:
-      String(parsed.dispositivos_vasculares_y_sondas ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
-    alertas_dispositivos:
-      String(parsed.alertas_dispositivos ?? '').trim() ||
-      'Sin alertas en dispositivos vasculares ni sondas.',
-    anotaciones_fase2_json: String(parsed.anotaciones_fase2_json ?? '[]').trim() || '[]',
-  };
 
   return {
     statusCode: 200,
     payload: {
       phase: 2,
-      phase2Result,
+      phaseResult: {
+        ubicacion_tet_vs_claviculas: String(parsed.ubicacion_tet_vs_claviculas ?? '').trim(),
+        clasificacion_tet:
+          String(parsed.clasificacion_tet ?? '').trim() ||
+          '[NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]',
+        conducta_tet: String(parsed.conducta_tet ?? '').trim(),
+        anotaciones_json: String(parsed.anotaciones_json ?? '[]').trim() || '[]',
+      },
       meta: {
         modelId,
         modelUsed,
-        imagesSent,
-        totalImageKB: Math.max(1, Math.round(totalBytes / 1024)),
+        imagesSent: 1,
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
       },
     },
   };
 }
 
+// PHASE 3 (Conditional: PICC, Arrow, Broviac, ECMO): Clavicles & SVC
 async function handlePhase3(
   ai: GoogleGenAI,
-  body: PhasedAnalyzeRequestBody
+  body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  if (!isValidImageAsset(body.apParenchymaOverview)) {
+  const asset = body.imageAsset;
+  if (!isValidImageAsset(asset)) {
     return {
       statusCode: 400,
-      payload: {
-        error: 'Falta la panorámica AP parenquimatosa para ejecutar la Fase 3.',
-      },
+      payload: { error: '[Fase 3 · HTTP 400] Falta el recorte clavicular/VCS (clavicleVcsCrop).' },
     };
   }
 
   const ctx = body.context ?? {};
-  const parts: Part[] = [];
-  let totalBytes = 0;
-  let imagesSent = 0;
+  const checked = new Set(ctx.dispositivosPresentes ?? []);
+  const targets = [
+    checked.has('picc') ? 'PICC/CPC (evaluar acceso superior)' : null,
+    checked.has('cvc_arrow') ? 'CVC Arrow' : null,
+    checked.has('cvc_broviac') ? 'CVC Broviac' : null,
+    checked.has('ecmo') ? 'Cánulas ECMO' : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
 
-  parts.push({
-    text: `IMAGEN 1 (AP COMPLETA · VENTANA PARENQUIMATOSA) — ${body.apParenchymaOverview.label}`,
-  });
-  parts.push({
-    inlineData: {
-      mimeType: body.apParenchymaOverview.mimeType || 'image/jpeg',
-      data: body.apParenchymaOverview.base64Data,
-    },
-  });
-  totalBytes += estimateBase64Bytes(body.apParenchymaOverview.base64Data);
-  imagesSent += 1;
+  const box = asset.cropBox ?? [40, 60, 580, 940];
+  const prompt = `MICRO-FASE 3 · CLAVÍCULAS Y VCS (RECUADRO GLOBAL AP [${box.join(',')}])
+Dispositivos consignados a rastrear: ${targets || 'Acceso vascular superior'}.
+Mapa vertebral previo: ${getVertebralMapSummary(body)}
+Inspecciona EXPLÍCITAMENTE lado DER (X<500) y lado IZQ (X>500). Reporta en qué tercio clavicular (lateral/anterior, medio o interno) o nivel vertebral de VCS/aurícula derecha se ubica la punta.
+Devuelve JSON plano (4 claves STRING):
+1. "inspeccion_lado_derecho_y_izquierdo": Lectura separada de región supraclavicular/clavicular/subclavia DERECHA (X<500) e IZQUIERDA (X>500).
+2. "hallazgos_vasculares_superiores": Trayecto, lado de entrada, tercio clavicular o nivel vertebral exacto de la punta y clasificación ([ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO EN ACCESO SUPERIOR]).
+3. "alertas_vasculares_superiores": Viñetas de malposición/subóptimo o "Sin alertas en accesos vasculares superiores."
+4. "anotaciones_json": JSON Array global 0..1000 para puntas subóptimas/críticas: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
 
-  if (isValidImageAsset(body.basalZoomParenchyma)) {
-    const box = body.basalZoomParenchyma.cropBox ?? [240, 120, 620, 880];
-    parts.push({
-      text: `IMAGEN 2 (RECORTE 2× BASES PULMONARES Y HEMIDIAFRAGMAS; recuadro global AP [ymin=${box[0]}, xmin=${box[1]}, ymax=${box[2]}, xmax=${box[3]}]) — ${body.basalZoomParenchyma.label}`,
-    });
-    parts.push({
-      inlineData: {
-        mimeType: body.basalZoomParenchyma.mimeType || 'image/jpeg',
-        data: body.basalZoomParenchyma.base64Data,
-      },
-    });
-    totalBytes += estimateBase64Bytes(body.basalZoomParenchyma.base64Data);
-    imagesSent += 1;
-  }
-
-  const hasLateral = Boolean(body.hasLateral) || isValidImageAsset(body.lateralOverview);
-  if (isValidImageAsset(body.lateralOverview)) {
-    parts.push({
-      text: `IMAGEN 3 (PROYECCIÓN LATERAL / RAYO HORIZONTAL) — ${body.lateralOverview.label}`,
-    });
-    parts.push({
-      inlineData: {
-        mimeType: body.lateralOverview.mimeType || 'image/jpeg',
-        data: body.lateralOverview.base64Data,
-      },
-    });
-    totalBytes += estimateBase64Bytes(body.lateralOverview.base64Data);
-    imagesSent += 1;
-  }
-
-  const basal = body.metricasBasales ?? ctx.metricasBasales;
-  const basalCue =
-    basal &&
-    typeof basal.baseDerechaPromedio === 'number' &&
-    typeof basal.baseIzquierdaLateralPromedio === 'number'
-      ? `- Auditoría interna de radiodensidad basal AP (escala 0–255, solo contraste interno): Base derecha=${basal.baseDerechaPromedio}, Base izquierda lateral=${basal.baseIzquierdaLateralPromedio}, Dif(D-I)=${basal.diferenciaDerechaMenosIzquierda ?? 0}. ${basal.interpretacionCuantitativa ?? ''}`
-      : '';
-
-  const prompt = `CONTEXTO FASE 3 (ANÁLISIS TISULAR EXCLUSIVO — TÓRAX, ABDOMEN Y MARCO ÓSEO):
-- Región: ${body.region || 'Tórax y Abdomen'} · Proyecciones: ${hasLateral ? 'AP + Lateral (evaluar Signo de la Columna sobre T9–T12)' : 'AP única'}
-- Antecedentes: EG ${ctx.edadGestacionalSemanas ? `${ctx.edadGestacionalSemanas} sem` : 'N/I'} · Días de vida ${ctx.diasDeVida || 'N/I'} · Peso ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'N/I'} · Soporte ${ctx.soporteRespiratorio || 'Sin apoyo'}
-- Calidad técnica / EIC (Fase 1): ${body.phase1Result?.calidad_tecnica || 'No informada'}
-${basalCue}
-
-DEVUELVE JSON PLANO (5 claves STRING):
-1. "cardiomediastino_y_timo": ICT estimado, bordes cardíacos (signo de la silueta), orientación del ápex, timo y centralidad traqueal/mediastínica.
-2. "parenquima_y_pleura": Volumen/simetría, parénquima lóbulo por lóbulo (destacando opacidades/condensaciones/atelectasias basales derechas o retrocardíacas y ${hasLateral ? 'Signo de la Columna en lateral' : 'comparación base derecha vs base izquierda lateral al borde cardíaco'}), ángulos costo/cardiofrénicos, derrame pleural y fugas aéreas.
-3. "abdomen_y_oseo": Patrón de gas intestinal, hígado/bazo, signos de alarma GI (asas fijas, neumatosis, gas portal, neumoperitoneo) o "No aplicable: estudio limitado a tórax"; clavículas, arcos costales, cuerpos vertebrales, densidad ósea y partes blandas.
-4. "alertas_tisulares": Viñetas con TODA opacidad/consolidación/atelectasia/neumonía focal, derrame pleural, fuga aérea, alarma abdominal o fractura detectada; si no hay, escribe "Sin hallazgos tisulares críticos inmediatos."
-5. "anotaciones_fase3_json": STRING JSON Array con cajas [ymin,xmin,ymax,xmax] y puntos en escala GLOBAL 0..1000 de la proyección original ("AP"${hasLateral ? '|"Lateral"' : ''}) para cada hallazgo tisular focal o crítico: [{"proyeccion":"AP"${hasLateral ? '|"Lateral"' : ''},"severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
-
-  parts.push({ text: prompt });
-
-  const { parsed, modelId, modelUsed } = await generatePhaseWithFreeCascade({
+  const { parsed, modelId, modelUsed } = await generateWithModelCascade({
     ai,
     phaseNumber: 3,
-    parts,
-    systemInstruction: PHASE3_SYSTEM_INSTRUCTION,
-    responseSchema: PHASE3_SCHEMA,
+    models: VISUAL_MICRO_MODELS,
+    parts: [buildSingleImagePart(asset), { text: prompt }],
+    systemInstruction: SYS_PHASE3_CLAVICLE_VCS,
+    responseSchema: PHASE3_CLAVICLE_VCS_SCHEMA,
   });
-
-  const phase3Result: Phase3Result = {
-    cardiomediastino_y_timo:
-      String(parsed.cardiomediastino_y_timo ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
-    parenquima_y_pleura:
-      String(parsed.parenquima_y_pleura ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
-    abdomen_y_oseo:
-      String(parsed.abdomen_y_oseo ?? '').trim() || 'No aplicable: estudio limitado a tórax.',
-    alertas_tisulares:
-      String(parsed.alertas_tisulares ?? '').trim() || 'Sin hallazgos tisulares críticos inmediatos.',
-    anotaciones_fase3_json: String(parsed.anotaciones_fase3_json ?? '[]').trim() || '[]',
-  };
 
   return {
     statusCode: 200,
     payload: {
       phase: 3,
-      phase3Result,
+      phaseResult: {
+        inspeccion_lado_derecho_y_izquierdo: String(
+          parsed.inspeccion_lado_derecho_y_izquierdo ?? ''
+        ).trim(),
+        hallazgos_vasculares_superiores: String(parsed.hallazgos_vasculares_superiores ?? '').trim(),
+        alertas_vasculares_superiores:
+          String(parsed.alertas_vasculares_superiores ?? '').trim() ||
+          'Sin alertas en accesos vasculares superiores.',
+        anotaciones_json: String(parsed.anotaciones_json ?? '[]').trim() || '[]',
+      },
       meta: {
         modelId,
         modelUsed,
-        imagesSent,
-        totalImageKB: Math.max(1, Math.round(totalBytes / 1024)),
+        imagesSent: 1,
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
       },
     },
   };
 }
 
+// PHASE 4 (Conditional: CVU, CAU, PICC, PRISMA): Lumbar & Umbilical Axis
 async function handlePhase4(
   ai: GoogleGenAI,
-  body: PhasedAnalyzeRequestBody
+  body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
-  if (!body.phase1Result || !body.phase3Result) {
+  const asset = body.imageAsset;
+  if (!isValidImageAsset(asset)) {
+    return {
+      statusCode: 400,
+      payload: { error: '[Fase 4 · HTTP 400] Falta el recorte lumbar/umbilical (lumbarUmbilicalCrop).' },
+    };
+  }
+
+  const ctx = body.context ?? {};
+  const checked = new Set(ctx.dispositivosPresentes ?? []);
+  const targets = [
+    checked.has('cvu') ? 'CVU' : null,
+    checked.has('cau') ? 'CAU' : null,
+    checked.has('picc') ? 'PICC/CPC (evaluar acceso inferior)' : null,
+    checked.has('prisma') ? 'PRISMA' : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+
+  const box = asset.cropBox ?? [350, 180, 940, 820];
+  const prompt = `MICRO-FASE 4 · EJE LUMBAR Y UMBILICAL T8–L5 (RECUADRO GLOBAL AP [${box.join(',')}])
+Dispositivos consignados a rastrear: ${targets || 'Accesos umbilicales/lumbares'}.
+Mapa vertebral previo: ${getVertebralMapSummary(body)}
+RECUERDA: X<500 = DER (Paciente: VCI/hígado/EID); X>500 = IZQ (Paciente: cámara gástrica/aorta/EII). Nunca informes una línea en X>500 como EID, y distingue SOG gruesa curvada hacia X>500 de filamentos vasculares finos. Verifica continuidad real desde el punto de entrada.
+Devuelve JSON plano (4 claves STRING):
+1. "continuidad_trayectos_y_lateralidad": Trazado continuo verificado desde entrada (DER X<500 vs IZQ X>500) y diferenciación explícita frente a sonda gástrica.
+2. "hallazgos_lumbares_umbilicales": Nivel vertebral exacto (T6–L5) de cada dispositivo consignado y clasificación ([ÓPTIMA], [SUBÓPTIMA / POSICIÓN PERIFÉRICA BAJA], [MALPOSICIONADA - ALERTA], o [NO VISUALIZADO EN EJE LUMBAR]).
+3. "alertas_lumbares_umbilicales": Viñetas de malposición/subóptimo o "Sin alertas en eje lumbar/umbilical."
+4. "anotaciones_json": JSON Array global 0..1000 para puntas subóptimas/críticas: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
+
+  const { parsed, modelId, modelUsed } = await generateWithModelCascade({
+    ai,
+    phaseNumber: 4,
+    models: VISUAL_MICRO_MODELS,
+    parts: [buildSingleImagePart(asset), { text: prompt }],
+    systemInstruction: SYS_PHASE4_LUMBAR_UMBILICAL,
+    responseSchema: PHASE4_LUMBAR_UMBILICAL_SCHEMA,
+  });
+
+  return {
+    statusCode: 200,
+    payload: {
+      phase: 4,
+      phaseResult: {
+        continuidad_trayectos_y_lateralidad: String(
+          parsed.continuidad_trayectos_y_lateralidad ?? ''
+        ).trim(),
+        hallazgos_lumbares_umbilicales: String(parsed.hallazgos_lumbares_umbilicales ?? '').trim(),
+        alertas_lumbares_umbilicales:
+          String(parsed.alertas_lumbares_umbilicales ?? '').trim() ||
+          'Sin alertas en eje lumbar/umbilical.',
+        anotaciones_json: String(parsed.anotaciones_json ?? '[]').trim() || '[]',
+      },
+      meta: {
+        modelId,
+        modelUsed,
+        imagesSent: 1,
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+      },
+    },
+  };
+}
+
+// PHASE 5 (Conditional: Sonda gástrica, Drenaje pleural, Otros): Tubes & Drains
+async function handlePhase5(
+  ai: GoogleGenAI,
+  body: MicroPhaseRequestBody
+): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
+  const asset = body.imageAsset;
+  if (!isValidImageAsset(asset)) {
+    return {
+      statusCode: 400,
+      payload: { error: '[Fase 5 · HTTP 400] Falta el recorte de sondas/drenajes (tubesDrainCrop).' },
+    };
+  }
+
+  const ctx = body.context ?? {};
+  const checked = new Set(ctx.dispositivosPresentes ?? []);
+  const targets = [
+    checked.has('sonda_gastrica') ? 'Sonda gástrica (SOG/SNG)' : null,
+    checked.has('drenaje_pleural') ? 'Drenaje pleural' : null,
+    checked.has('otros')
+      ? `Otro dispositivo (${(ctx.otrosDispositivos ?? '').trim() || 'especificado'})`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+
+  const box = asset.cropBox ?? [250, 100, 850, 900];
+  const prompt = `MICRO-FASE 5 · SONDAS Y DRENAJES (RECUADRO GLOBAL AP [${box.join(',')}])
+Dispositivos consignados: ${targets || 'Sonda gástrica / Drenaje pleural'}.
+Mapa vertebral previo: ${getVertebralMapSummary(body)}
+Evalúa trayecto, lateralidad (DER X<500 / IZQ X>500), punta distal y muesca/orificio lateral proximal.
+Devuelve JSON plano (3 claves STRING):
+1. "hallazgos_sondas_y_drenajes": Ubicación exacta y clasificación ([ÓPTIMA], [SUBÓPTIMA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]).
+2. "alertas_sondas_y_drenajes": Viñetas de alerta o "Sin alertas en sondas ni drenajes."
+3. "anotaciones_json": JSON Array global 0..1000 si hay malposición: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
+
+  const { parsed, modelId, modelUsed } = await generateWithModelCascade({
+    ai,
+    phaseNumber: 5,
+    models: VISUAL_MICRO_MODELS,
+    parts: [buildSingleImagePart(asset), { text: prompt }],
+    systemInstruction: SYS_PHASE5_TUBES_DRAIN,
+    responseSchema: PHASE5_TUBES_DRAIN_SCHEMA,
+  });
+
+  return {
+    statusCode: 200,
+    payload: {
+      phase: 5,
+      phaseResult: {
+        hallazgos_sondas_y_drenajes: String(parsed.hallazgos_sondas_y_drenajes ?? '').trim(),
+        alertas_sondas_y_drenajes:
+          String(parsed.alertas_sondas_y_drenajes ?? '').trim() ||
+          'Sin alertas en sondas ni drenajes.',
+        anotaciones_json: String(parsed.anotaciones_json ?? '[]').trim() || '[]',
+      },
+      meta: {
+        modelId,
+        modelUsed,
+        imagesSent: 1,
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+      },
+    },
+  };
+}
+
+// PHASE 6 (Always): AP Parenchymal Tissue Analysis + JS Basal Metrics
+async function handlePhase6(
+  ai: GoogleGenAI,
+  body: MicroPhaseRequestBody
+): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
+  const asset = body.imageAsset;
+  if (!isValidImageAsset(asset)) {
+    return {
+      statusCode: 400,
+      payload: { error: '[Fase 6 · HTTP 400] Falta la panorámica AP parenquimatosa (parenchymaOverview).' },
+    };
+  }
+
+  const ctx = body.context ?? {};
+  const basal = body.metricasBasales ?? ctx.metricasBasales;
+  const basalCue =
+    basal &&
+    typeof basal.baseDerechaPromedio === 'number' &&
+    typeof basal.baseIzquierdaLateralPromedio === 'number'
+      ? `Contraste basal interno (solo orientación): Base DER=${basal.baseDerechaPromedio}, Base IZQ lateral=${basal.baseIzquierdaLateralPromedio}, Dif(D-I)=${basal.diferenciaDerechaMenosIzquierda ?? 0}. ${basal.interpretacionCuantitativa ?? ''}`
+      : '';
+
+  const p1 = body.phaseResults?.phase1 as Record<string, unknown> | undefined;
+  const prompt = `MICRO-FASE 6 · ANÁLISIS TISULAR AP (CORAZÓN, PULMÓN, PLEURA, ABDOMEN Y ÓSEO)
+Región: ${body.region || 'Tórax y Abdomen'} · EG: ${ctx.edadGestacionalSemanas || 'N/I'} sem · Días vida: ${ctx.diasDeVida || 'N/I'} · Peso: ${ctx.pesoGramos || 'N/I'} g · Soporte: ${ctx.soporteRespiratorio || 'Sin apoyo'}.
+Calidad técnica (Fase 1): ${typeof p1?.calidad_tecnica === 'string' ? p1.calidad_tecnica : 'N/I'}
+${basalCue}
+Devuelve JSON plano (5 claves STRING):
+1. "cardiomediastino_y_timo": ICT estimado, bordes cardíacos (signo de la silueta), ápex, timo y centralidad mediastínica.
+2. "parenquima_y_pleura": Volumen/simetría, parénquima lóbulo por lóbulo (opacidades/condensaciones/atelectasias basales derechas DER X<500 o retrocardíacas IZQ X>500), ángulos costo/cardiofrénicos, derrames y fugas aéreas.
+3. "abdomen_y_oseo": Gas intestinal, hígado/bazo, signos de alarma GI (asas fijas, neumatosis, gas portal, neumoperitoneo) o "No aplicable: estudio limitado a tórax"; clavículas, costillas, vértebras, densidad ósea y partes blandas.
+4. "alertas_tisulares": Viñetas con toda opacidad/consolidación/atelectasia/neumonía focal, derrame, fuga aérea, alarma abdominal o fractura; o "Sin hallazgos tisulares críticos inmediatos."
+5. "anotaciones_json": JSON Array global 0..1000 con cajas [ymin,xmin,ymax,xmax] para hallazgos tisulares focales: [{"proyeccion":"AP","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
+
+  const { parsed, modelId, modelUsed } = await generateWithModelCascade({
+    ai,
+    phaseNumber: 6,
+    models: VISUAL_MICRO_MODELS,
+    parts: [buildSingleImagePart(asset), { text: prompt }],
+    systemInstruction: SYS_PHASE6_PARENCHYMA,
+    responseSchema: PHASE6_PARENCHYMA_SCHEMA,
+  });
+
+  return {
+    statusCode: 200,
+    payload: {
+      phase: 6,
+      phaseResult: {
+        cardiomediastino_y_timo:
+          String(parsed.cardiomediastino_y_timo ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
+        parenquima_y_pleura:
+          String(parsed.parenquima_y_pleura ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
+        abdomen_y_oseo:
+          String(parsed.abdomen_y_oseo ?? '').trim() || 'No aplicable: estudio limitado a tórax.',
+        alertas_tisulares:
+          String(parsed.alertas_tisulares ?? '').trim() ||
+          'Sin hallazgos tisulares críticos inmediatos.',
+        anotaciones_json: String(parsed.anotaciones_json ?? '[]').trim() || '[]',
+      },
+      meta: {
+        modelId,
+        modelUsed,
+        imagesSent: 1,
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+      },
+    },
+  };
+}
+
+// PHASE 7 (Conditional: Lateral / Rayo Horizontal attached)
+async function handlePhase7(
+  ai: GoogleGenAI,
+  body: MicroPhaseRequestBody
+): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
+  const asset = body.imageAsset;
+  if (!isValidImageAsset(asset)) {
+    return {
+      statusCode: 400,
+      payload: { error: '[Fase 7 · HTTP 400] Falta la proyección lateral (lateralCrop).' },
+    };
+  }
+
+  const ctx = body.context ?? {};
+  const prompt = `MICRO-FASE 7 · PROYECCIÓN LATERAL / RAYO HORIZONTAL
+Soporte: ${ctx.soporteRespiratorio || 'Sin apoyo'} · Dispositivos consignados: ${detectReportedDevices(ctx).map((d) => d.label).join(', ') || 'Ninguno'}.
+Devuelve JSON plano (5 claves STRING):
+1. "signo_columna_y_parenquima_lateral": Signo de la Columna sobre T9–T12, opacidades retrocardíacas/basales y cisuras.
+2. "espacio_retroesternal_y_fugas": Neumotórax anterior, neumomediastino, neumopericardio y aire libre subdiafragmático anterior.
+3. "profundidad_ap_dispositivos": Profundidad anteroposterior de puntas visibles (CVU/PICC/TET/drenaje) si existen dispositivos consignados.
+4. "alertas_laterales": Viñetas de hallazgos críticos en proyección lateral o "Sin alertas adicionales en proyección lateral."
+5. "anotaciones_json": JSON Array global 0..1000 en proyección "Lateral": [{"proyeccion":"Lateral","severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}], o "[]".`;
+
+  const { parsed, modelId, modelUsed } = await generateWithModelCascade({
+    ai,
+    phaseNumber: 7,
+    models: VISUAL_MICRO_MODELS,
+    parts: [buildSingleImagePart(asset), { text: prompt }],
+    systemInstruction: SYS_PHASE7_LATERAL,
+    responseSchema: PHASE7_LATERAL_SCHEMA,
+  });
+
+  return {
+    statusCode: 200,
+    payload: {
+      phase: 7,
+      phaseResult: {
+        signo_columna_y_parenquima_lateral:
+          String(parsed.signo_columna_y_parenquima_lateral ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
+        espacio_retroesternal_y_fugas:
+          String(parsed.espacio_retroesternal_y_fugas ?? '').trim() || CLINICAL_HUMILITY_PHRASE,
+        profundidad_ap_dispositivos:
+          String(parsed.profundidad_ap_dispositivos ?? '').trim() || 'Sin comentarios adicionales.',
+        alertas_laterales:
+          String(parsed.alertas_laterales ?? '').trim() ||
+          'Sin alertas adicionales en proyección lateral.',
+        anotaciones_json: String(parsed.anotaciones_json ?? '[]').trim() || '[]',
+      },
+      meta: {
+        modelId,
+        modelUsed,
+        imagesSent: 1,
+        totalImageKB: Math.max(1, Math.round(estimateBase64Bytes(asset.base64Data) / 1024)),
+      },
+    },
+  };
+}
+
+// PHASE 8 (Always, ZERO images): Final Clinical Synthesis on gemini-2.5-flash
+async function handlePhase8(
+  ai: GoogleGenAI,
+  body: MicroPhaseRequestBody
+): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
+  const pr = body.phaseResults ?? {};
+  const p1 = pr.phase1 as Record<string, unknown> | undefined;
+  const p2 = pr.phase2 as Record<string, unknown> | undefined;
+  const p3 = pr.phase3 as Record<string, unknown> | undefined;
+  const p4 = pr.phase4 as Record<string, unknown> | undefined;
+  const p5 = pr.phase5 as Record<string, unknown> | undefined;
+  const p6 = pr.phase6 as Record<string, unknown> | undefined;
+  const p7 = pr.phase7 as Record<string, unknown> | undefined;
+
+  if (!p1 || !p6) {
     return {
       statusCode: 400,
       payload: {
-        error: 'Faltan los hallazgos consolidados previos para emitir el dictamen final (Fase 4).',
+        error: '[Fase 8 · HTTP 400] Faltan los resultados previos de Fase 1 y Fase 6 para emitir el dictamen.',
       },
     };
   }
 
   const ctx = body.context ?? {};
   const refVertebral = getVertebralRefLabel(ctx.pesoGramos);
-  const lateralDetected = Boolean(body.hasLateral);
+  const lateralDetected = Boolean(body.hasLateral || p7);
   const originalProjectionCount =
     typeof body.originalProjectionCount === 'number' && body.originalProjectionCount > 0
       ? body.originalProjectionCount
@@ -1347,15 +1495,41 @@ async function handlePhase4(
     : 'NINGUNO CONSIGNADO EN LA SOLICITUD';
 
   const deviceSectionRule = hasConsignedDevices
-    ? `Tabla Markdown de 4 columnas (| Dispositivo | Trayecto y Nivel Distal | Estado | Conducta |) evaluando ÚNICAMENTE los dispositivos consignados (${reportedDevicesSummary}) como [ÓPTIMA], [SUBÓPTIMA] o [MALPOSICIONADA - ALERTA] (o [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS] si aplica). NO agregues dispositivos no consignados.`
+    ? `Tabla Markdown de 4 columnas (| Dispositivo | Trayecto y Nivel Distal | Estado | Conducta |) evaluando ÚNICAMENTE los dispositivos consignados (${reportedDevicesSummary}) con clasificaciones [ÓPTIMA], [ALTO - RIESGO DE EXTUBACIÓN], [SUBÓPTIMA], [MALPOSICIONADA - ALERTA] o [NO VISUALIZADO CON CERTEZA - VERIFICAR EN PACS]. NO agregues dispositivos no consignados.`
     : `Escribe EXACTAMENTE: "${NO_DEVICES_SCOPE_TEXT}"`;
 
-  const p1 = body.phase1Result;
-  const p2 = body.phase2Result;
-  const p3 = body.phase3Result;
+  const blocks: string[] = [];
+  blocks.push(`[Calidad técnica y referencia vertebral]\n- Calidad: ${String(p1.calidad_tecnica ?? '')}\n- Mapa vertebral: ${String(p1.mapa_vertebral_y ?? '')}`);
+  if (p2) {
+    blocks.push(
+      `[Vía aérea y TET]\n- Relación clavículas/carina: ${String(p2.ubicacion_tet_vs_claviculas ?? '')}\n- Clasificación: ${String(p2.clasificacion_tet ?? '')}\n- Conducta: ${String(p2.conducta_tet ?? '')}\n- Anotaciones: ${String(p2.anotaciones_json ?? '[]')}`
+    );
+  }
+  if (p3) {
+    blocks.push(
+      `[Accesos vasculares claviculares y VCS]\n- Lado DER/IZQ: ${String(p3.inspeccion_lado_derecho_y_izquierdo ?? '')}\n- Hallazgos: ${String(p3.hallazgos_vasculares_superiores ?? '')}\n- Alertas: ${String(p3.alertas_vasculares_superiores ?? '')}\n- Anotaciones: ${String(p3.anotaciones_json ?? '[]')}`
+    );
+  }
+  if (p4) {
+    blocks.push(
+      `[Eje lumbar y umbilical]\n- Continuidad/lateralidad: ${String(p4.continuidad_trayectos_y_lateralidad ?? '')}\n- Hallazgos: ${String(p4.hallazgos_lumbares_umbilicales ?? '')}\n- Alertas: ${String(p4.alertas_lumbares_umbilicales ?? '')}\n- Anotaciones: ${String(p4.anotaciones_json ?? '[]')}`
+    );
+  }
+  if (p5) {
+    blocks.push(
+      `[Sondas y drenajes]\n- Hallazgos: ${String(p5.hallazgos_sondas_y_drenajes ?? '')}\n- Alertas: ${String(p5.alertas_sondas_y_drenajes ?? '')}\n- Anotaciones: ${String(p5.anotaciones_json ?? '[]')}`
+    );
+  }
+  blocks.push(
+    `[Tejidos AP]\n- Cardiomediastino/timo: ${String(p6.cardiomediastino_y_timo ?? '')}\n- Parénquima/pleura: ${String(p6.parenquima_y_pleura ?? '')}\n- Abdomen/óseo: ${String(p6.abdomen_y_oseo ?? '')}\n- Alertas tisulares: ${String(p6.alertas_tisulares ?? '')}\n- Anotaciones: ${String(p6.anotaciones_json ?? '[]')}`
+  );
+  if (p7) {
+    blocks.push(
+      `[Proyección Lateral]\n- Signo de la Columna/parénquima: ${String(p7.signo_columna_y_parenquima_lateral ?? '')}\n- Retroesternal/fugas: ${String(p7.espacio_retroesternal_y_fugas ?? '')}\n- Profundidad AP dispositivos: ${String(p7.profundidad_ap_dispositivos ?? '')}\n- Alertas: ${String(p7.alertas_laterales ?? '')}\n- Anotaciones: ${String(p7.anotaciones_json ?? '[]')}`
+    );
+  }
 
-  // Phase 4 receives ZERO images — pure clinical synthesis & reconciliation prompt
-  const clinicalSynthesisPrompt = `ANTECEDENTES CLÍNICOS DEL RECIÉN NACIDO:
+  const synthesisPrompt = `ANTECEDENTES CLÍNICOS DEL RECIÉN NACIDO:
 - Peso: ${ctx.pesoGramos ? `${ctx.pesoGramos} g` : 'No informado'} (referencia vertebral: ${refVertebral})
 - Edad Gestacional: ${ctx.edadGestacionalSemanas ? `${ctx.edadGestacionalSemanas} semanas` : 'No informada'}
 - Días de vida: ${ctx.diasDeVida || 'No informados'}
@@ -1363,42 +1537,27 @@ async function handlePhase4(
 - Región y proyecciones: ${body.region || 'Tórax y Abdomen'} · ${lateralDetected ? 'AP + Lateral' : 'AP única'}
 - Dispositivos invasivos consignados (ALCANCE ESTRICTO): ${reportedDevicesSummary}
 
-HALLAZGOS CONSOLIDADOS (USO INTERNO — NO MENCIONAR FASES, FILTROS, RECORTES NI SOFTWARE EN EL INFORME):
-[Bloque A · Calidad técnica y Vía Aérea]
-- Calidad técnica: ${p1.calidad_tecnica}
-- Referencia vertebral: ${p1.mapa_vertebral_y}
-- Vía aérea / TET: ${p1.evaluacion_tet}
-- Coordenadas alerta A: ${p1.anotaciones_fase1_json}
+DATOS CONSOLIDADOS DE LECTURA (USO INTERNO — NO MENCIONAR FASES, FILTROS, RECORTES, REGLAS NI ALGORITMOS EN EL INFORME):
+${blocks.join('\n\n')}
 
-[Bloque B · Dispositivos Vasculares y Sondas Consignados]
-- Evaluación: ${p2 ? p2.dispositivos_vasculares_y_sondas : 'Sin dispositivos vasculares ni sondas consignados.'}
-- Alertas dispositivos: ${p2 ? p2.alertas_dispositivos : 'Sin alertas.'}
-- Coordenadas alerta B: ${p2 ? p2.anotaciones_fase2_json : '[]'}
-
-[Bloque C · Evaluación Tisular Torácica, Abdominal y Ósea]
-- Cardiomediastino y timo: ${p3.cardiomediastino_y_timo}
-- Parénquima pulmonar y pleura: ${p3.parenquima_y_pleura}
-- Abdomen y marco óseo: ${p3.abdomen_y_oseo}
-- Alertas tisulares: ${p3.alertas_tisulares}
-- Coordenadas alerta C: ${p3.anotaciones_fase3_json}
-
-INSTRUCCIONES DE SALIDA JSON PLANA (10 claves STRING; lenguaje médico radiológico formal en español):
-1. "nivel_urgencia_global": "Crítico", "Prioritario" o "Seguimiento Habitual" (al menos "Prioritario" si hay opacidad pulmonar focal o dispositivo subóptimo; "Crítico" si TET muy bajo/alto, fuga aérea, CAU T10–L2, CVU intracardíaco/portal o alarma GI).
+SALIDA JSON PLANA (10 claves STRING en español radiológico médico formal):
+1. "nivel_urgencia_global": "Crítico", "Prioritario" o "Seguimiento Habitual" ("Crítico" si TET [ALTO - RIESGO DE EXTUBACIÓN] o bajo, fuga aérea, CAU T10–L2, CVU intracardíaco/portal o alarma GI; al menos "Prioritario" si opacidad focal o dispositivo subóptimo).
 2. "proyecciones_criticas": "AP", "Lateral", "AP, Lateral" o "Ninguna".
-3. "sintesis_ficha_clinica": Prosa técnica estricta de médico radiólogo para ficha clínica electrónica, MÁXIMO 250 PALABRAS (ideal 130–200 palabras, sin títulos Markdown ni mención de software/filtros/fases): técnica, dispositivos consignados (o ausencia de consignación), hallazgos torácicos/abdominales/óseos clave e impresión diagnóstica.
-4. "alertas_criticas_seguridad": Viñetas directas con TODOS los hallazgos accionables: (a) dispositivos consignados malposicionados/subóptimos o no visualizados con certeza, (b) fugas aéreas, (c) TODA opacidad/consolidación/atelectasia/neumonía focal o derrame pleural descrito en sección 4, (d) alarma abdominal o fracturas. Si no hay hallazgos accionables: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
+3. "sintesis_ficha_clinica": Prosa técnica estricta de médico radiólogo para ficha clínica electrónica, MÁXIMO 250 PALABRAS (sin Markdown ni jerga de software): técnica, dispositivos consignados, hallazgos clave e impresión diagnóstica.
+4. "alertas_criticas_seguridad": Viñetas directas con TODOS los hallazgos accionables (TET alto/bajo, dispositivos malposicionados/subóptimos/no visualizados, fugas aéreas, TODA opacidad/consolidación/atelectasia/neumonía focal o derrame descrito en sección 4, alarma abdominal/fracturas). Si no hay: "Sin alertas críticas inmediatas en la posición de dispositivos ni fugas aéreas evidentes."
 5. "contexto_y_calidad_tecnica": Viñetas claras (proyección, rotación, arcos costales posteriores derechos, penetración, artefactos).
 6. "evaluacion_dispositivos": ${deviceSectionRule}
 7. "hallazgos_toracicos": Viñetas ordenadas (cardiomediastino/ICT/timo, volumen/simetría, parénquima lóbulo por lóbulo${lateralDetected ? ' + Signo de la Columna en lateral' : ''}, pleura/ángulos y fugas aéreas).
 8. "hallazgos_abdominales_y_oseos": Viñetas claras de abdomen (o "No aplicable: estudio limitado a tórax") y marco óseo/partes blandas.
-9. "impresion_diagnostica_y_correlacion": 2 a 4 puntos numerados priorizados correlacionando EG, días de vida, peso, soporte ventilatorio y conducta sugerida.
-10. "anotaciones_criticas_json": STRING JSON Array unificando TODAS las coordenadas válidas (0..1000) de dispositivos malposicionados/subóptimos y hallazgos críticos/opacidades focales de los bloques A, B y C en proyección original ("AP"${lateralDetected ? '|"Lateral"' : ''}), o "[]" si no hay. Formato: [{"proyeccion":"AP"${lateralDetected ? '|"Lateral"' : ''},"severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}].`;
+9. "impresion_diagnostica_y_correlacion": 2 a 4 puntos numerados priorizados correlacionando EG, días de vida, peso, soporte y conducta sugerida.
+10. "anotaciones_criticas_json": STRING JSON Array unificando todas las coordenadas válidas (0..1000) de dispositivos malposicionados/subóptimos y hallazgos críticos/opacidades focales en proyección original ("AP"${lateralDetected ? '|"Lateral"' : ''}), o "[]". Formato: [{"proyeccion":"AP"${lateralDetected ? '|"Lateral"' : ''},"severidad":"critico"|"suboptimo","titulo":"máx 45 car","detalle":"máx 90 car","punto_x":0..1000,"punto_y":0..1000,"caja":[ymin,xmin,ymax,xmax]}].`;
 
-  const { parsed, modelId, modelUsed } = await generatePhaseWithFreeCascade({
+  const { parsed, modelId, modelUsed } = await generateWithModelCascade({
     ai,
-    phaseNumber: 4,
-    parts: [{ text: clinicalSynthesisPrompt }],
-    systemInstruction: PHASE4_SYSTEM_INSTRUCTION,
+    phaseNumber: 8,
+    models: SYNTHESIS_MODELS,
+    parts: [{ text: synthesisPrompt }],
+    systemInstruction: SYS_PHASE8_SYNTHESIS,
     responseSchema: FINAL_RESPONSE_SCHEMA,
   });
 
@@ -1416,11 +1575,9 @@ INSTRUCCIONES DE SALIDA JSON PLANA (10 claves STRING; lenguaje médico radiológ
   if (!hasConsignedDevices) {
     evaluacionDispositivos = NO_DEVICES_SCOPE_TEXT;
   } else {
-    evaluacionDispositivos = cleanField(
-      parsed.evaluacion_dispositivos,
-      CLINICAL_HUMILITY_PHRASE
-    );
+    evaluacionDispositivos = cleanField(parsed.evaluacion_dispositivos, CLINICAL_HUMILITY_PHRASE);
 
+    // Deterministic reconciliation: verify every consigned device appears in section 3 or section 1
     const combinedDevicesText = `${evaluacionDispositivos}\n${alertasSeguridad}`;
     const missingDevices = reportedDevices.filter(
       (spec) => !spec.matchPattern.test(combinedDevicesText)
@@ -1442,34 +1599,38 @@ INSTRUCCIONES DE SALIDA JSON PLANA (10 claves STRING; lenguaje médico radiológ
     }
   }
 
-  const hallazgosToracicos = cleanField(
-    parsed.hallazgos_toracicos,
-    CLINICAL_HUMILITY_PHRASE
-  );
+  const hallazgosToracicos = cleanField(parsed.hallazgos_toracicos, CLINICAL_HUMILITY_PHRASE);
   const impresionDiagnostica = cleanField(
     parsed.impresion_diagnostica_y_correlacion,
     CLINICAL_HUMILITY_PHRASE
   );
 
-  // Merge annotations from Phase 4 with any valid upstream Phase 1/2/3 annotations
-  const phase4Annotations = parseCriticalAnnotations(
+  // Merge annotations from Phase 8 with all valid upstream micro-phase annotations (Phases 2..7)
+  const phase8Annotations = parseCriticalAnnotations(
     parsed.anotaciones_criticas_json,
     lateralDetected
   );
-  const upstreamAnnotations = [
-    ...parseCriticalAnnotations(p1.anotaciones_fase1_json, lateralDetected),
-    ...(p2 ? parseCriticalAnnotations(p2.anotaciones_fase2_json, lateralDetected) : []),
-    ...parseCriticalAnnotations(p3.anotaciones_fase3_json, lateralDetected),
-  ];
-  const mergedAnnotations = mergeAnnotationsDeduplicated(phase4Annotations, upstreamAnnotations);
+  const upstreamAnnotations: ParsedCriticalAnnotation[] = [];
+  for (const key of ['phase2', 'phase3', 'phase4', 'phase5', 'phase6', 'phase7'] as const) {
+    const block = pr[key] as Record<string, unknown> | undefined;
+    if (block && typeof block.anotaciones_json === 'string') {
+      upstreamAnnotations.push(...parseCriticalAnnotations(block.anotaciones_json, lateralDetected));
+    }
+  }
+  const mergedAnnotations = mergeAnnotationsDeduplicated(phase8Annotations, upstreamAnnotations);
 
-  // Deterministic pulmonary coherence guard
+  // Deterministic pulmonary coherence guard + high TET urgency escalation
+  const baseUrgency =
+    p2 && /ALTO\s*-\s*RIESGO\s*DE\s*EXTUBACI/i.test(String(p2.clasificacion_tet ?? ''))
+      ? 'Crítico'
+      : normalizeUrgency(parsed.nivel_urgencia_global);
+
   const reconciled = reconcileCriticalPulmonaryFindings({
     alertasSeguridad,
     hallazgosToracicos,
     impresionDiagnostica,
     annotations: mergedAnnotations,
-    urgency: normalizeUrgency(parsed.nivel_urgencia_global),
+    urgency: baseUrgency,
   });
 
   alertasSeguridad = reconciled.alertasSeguridad;
@@ -1521,7 +1682,7 @@ INSTRUCCIONES DE SALIDA JSON PLANA (10 claves STRING; lenguaje médico radiológ
   return {
     statusCode: 200,
     payload: {
-      phase: 4,
+      phase: 8,
       report,
       meta: {
         modelUsed,
@@ -1530,7 +1691,7 @@ INSTRUCCIONES DE SALIDA JSON PLANA (10 claves STRING; lenguaje médico radiológ
         imageTransmissionOk: true,
         lateralIncluded: lateralDetected,
         thinkingLevel: 'STANDARD',
-        mediaResolution: 'PHASED_4_STAGE',
+        mediaResolution: 'MICRO_PHASE_8_STAGE',
         annotationsCount: criticalAnnotations.length,
         pythonPixelAudit: false,
       },
@@ -1539,11 +1700,11 @@ INSTRUCCIONES DE SALIDA JSON PLANA (10 claves STRING; lenguaje médico radiológ
 }
 
 // ============================================================================
-// UNIFIED ENTRYPOINT (USED BY BOTH NETLIFY FUNCTIONS & EXPRESS SERVER)
+// UNIFIED ENTRYPOINT (NETLIFY FUNCTIONS + EXPRESS SERVER)
 // ============================================================================
 
 export async function processAnalyzeRadiographRequest(
-  body: PhasedAnalyzeRequestBody
+  body: MicroPhaseRequestBody
 ): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
   try {
     if (!body || typeof body !== 'object') {
@@ -1564,12 +1725,20 @@ export async function processAnalyzeRadiographRequest(
         return await handlePhase3(ai, body);
       case 4:
         return await handlePhase4(ai, body);
+      case 5:
+        return await handlePhase5(ai, body);
+      case 6:
+        return await handlePhase6(ai, body);
+      case 7:
+        return await handlePhase7(ai, body);
+      case 8:
+        return await handlePhase8(ai, body);
       default:
         return {
           statusCode: 400,
           payload: {
             error:
-              '[HTTP 400] Fase de análisis no especificada o inválida. Actualiza la aplicación e inténtalo nuevamente.',
+              '[HTTP 400] Micro-fase de análisis inválida (se esperaba fase 1..8). Actualiza la aplicación e inténtalo nuevamente.',
           },
         };
     }
@@ -1619,7 +1788,7 @@ export const handler = async (event: any) => {
       statusCode: 405,
       headers: JSON_HEADERS,
       body: JSON.stringify({
-        error: 'Método no permitido. Utiliza POST para analizar una radiografía.',
+        error: '[HTTP 405] Método no permitido. Utiliza POST para analizar una radiografía.',
       }),
     };
   }
@@ -1630,17 +1799,17 @@ export const handler = async (event: any) => {
       : String(event.body)
     : '';
 
-  let body: PhasedAnalyzeRequestBody;
+  let body: MicroPhaseRequestBody;
   try {
     body = rawEventBody
-      ? (JSON.parse(rawEventBody) as PhasedAnalyzeRequestBody)
-      : ({} as PhasedAnalyzeRequestBody);
+      ? (JSON.parse(rawEventBody) as MicroPhaseRequestBody)
+      : ({} as MicroPhaseRequestBody);
   } catch {
     return {
       statusCode: 400,
       headers: JSON_HEADERS,
       body: JSON.stringify({
-        error: 'El cuerpo de la solicitud no contiene JSON válido.',
+        error: '[HTTP 400] El cuerpo de la solicitud no contiene JSON válido.',
       }),
     };
   }

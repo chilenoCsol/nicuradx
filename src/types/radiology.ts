@@ -338,6 +338,34 @@ export interface PhasedImageAsset {
   cropBox?: [number, number, number, number];
 }
 
+export type MicroPhaseNumber = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+
+export interface MicroPhaseImageAsset {
+  id: string;
+  phase: 1 | 2 | 3 | 4 | 5 | 6 | 7;
+  label: string;
+  projection: 'AP' | 'Lateral';
+  modality: string;
+  base64Data: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  /** Global [ymin, xmin, ymax, xmax] normalized 0..1000 on the original projection */
+  cropBox: [number, number, number, number];
+}
+
+export interface MicroPhaseAssets {
+  overviewCalib: MicroPhaseImageAsset;
+  airwayCrop?: MicroPhaseImageAsset;
+  clavicleVcsCrop?: MicroPhaseImageAsset;
+  lumbarUmbilicalCrop?: MicroPhaseImageAsset;
+  tubesDrainCrop?: MicroPhaseImageAsset;
+  parenchymaOverview: MicroPhaseImageAsset;
+  lateralCrop?: MicroPhaseImageAsset;
+  metricasBasales: BasalDensityMetrics;
+  hasLateral: boolean;
+}
+
 export interface PhasedAnalysisAssets {
   phase1: {
     apClaheOverview: PhasedImageAsset;

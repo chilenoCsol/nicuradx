@@ -2,6 +2,8 @@ import type {
   BasalDensityMetrics,
   ClinicalContext,
   DirectedLandmarkZoom,
+  MicroPhaseAssets,
+  MicroPhaseImageAsset,
   MultiExposureChannel,
   PhasedAnalysisAssets,
   PhasedImageAsset,
@@ -953,3 +955,507 @@ export async function preparePhasedAnalysisAssets(
     hasLateral: Boolean(lateralOverview),
   };
 }
+
+// ============================================================================
+// 8-MICRO-PHASE OPTICAL ENGINE (API-ONLY RULER, TOP-HAT, HIGH-EXPOSURE, CLAHE 12×12)
+// ============================================================================
+
+const MICRO_PHASE_JPEG_QUALITY = 0.85;
+
+/**
+ * Separable 2D morphological White Top-Hat (I - opening(I)) isolating fine
+ * radiopaque tubular structures (1–2 Fr PICC/CPC filaments) over bright clavicles/bone.
+ */
+function applyTubularWhiteTopHat(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  radius = 3,
+  boost = 1.1
+): Uint8Array {
+  const len = width * height;
+  const erodeX = new Uint8Array(len);
+  const erodeXY = new Uint8Array(len);
+  const dilateX = new Uint8Array(len);
+  const opened = new Uint8Array(len);
+
+  // Horizontal erosion
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let minV = 255;
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      for (let k = x0; k <= x1; k++) {
+        const v = gray[row + k];
+        if (v < minV) minV = v;
+      }
+      erodeX[row + x] = minV;
+    }
+  }
+
+  // Vertical erosion
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(height - 1, y + radius);
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let minV = 255;
+      for (let k = y0; k <= y1; k++) {
+        const v = erodeX[k * width + x];
+        if (v < minV) minV = v;
+      }
+      erodeXY[row + x] = minV;
+    }
+  }
+
+  // Horizontal dilation
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let maxV = 0;
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      for (let k = x0; k <= x1; k++) {
+        const v = erodeXY[row + k];
+        if (v > maxV) maxV = v;
+      }
+      dilateX[row + x] = maxV;
+    }
+  }
+
+  // Vertical dilation (completes morphological opening)
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(height - 1, y + radius);
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let maxV = 0;
+      for (let k = y0; k <= y1; k++) {
+        const v = dilateX[k * width + x];
+        if (v > maxV) maxV = v;
+      }
+      opened[row + x] = maxV;
+    }
+  }
+
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    const topHat = Math.max(0, gray[i] - opened[i]);
+    out[i] = clampByte(gray[i] + topHat * boost);
+  }
+  return out;
+}
+
+/**
+ * Draws the internal radiological ruler ONLY on canvases transmitted to the API:
+ * - AP views: "DER (Paciente)" in X < 50%, "IZQ (Paciente)" in X > 50%, subtle midline,
+ *   and horizontal global Y10..Y90 coordinate ticks mapped accurately to the cropBox.
+ * - Lateral view: "LATERAL" tag + global Y10..Y90 ticks.
+ */
+function drawApiAnatomicalRulerOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  cropBox: [number, number, number, number],
+  projection: 'AP' | 'Lateral'
+): void {
+  const [yMinN, xMinN, yMaxN, xMaxN] = cropBox;
+  const spanY = Math.max(1, yMaxN - yMinN);
+  const spanX = Math.max(1, xMaxN - xMinN);
+
+  ctx.save();
+  const fontSize = Math.max(11, Math.round(Math.min(width, height) * 0.017));
+  ctx.font = `700 ${fontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  ctx.textBaseline = 'middle';
+
+  const drawBadge = (text: string, x: number, y: number, align: 'left' | 'right' | 'center') => {
+    const padX = 6;
+    const textW = ctx.measureText(text).width;
+    const boxW = textW + padX * 2;
+    const boxH = fontSize + 6;
+    const bx = align === 'left' ? x : align === 'right' ? x - boxW : x - boxW / 2;
+    const by = y - boxH / 2;
+
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeStyle = 'rgba(72, 240, 178, 0.85)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, boxW, boxH);
+
+    ctx.fillStyle = '#E6FFF6';
+    ctx.textAlign = 'left';
+    ctx.fillText(text, bx + padX, y + 0.5);
+  };
+
+  if (projection === 'AP') {
+    // Top laterality banners strictly anchored to patient's anatomical sides
+    const topY = Math.max(14, Math.round(fontSize * 0.95));
+    if (xMinN < 500) {
+      drawBadge('DER (Paciente)', 8, topY, 'left');
+    }
+    if (xMaxN > 500) {
+      drawBadge('IZQ (Paciente)', width - 8, topY, 'right');
+    }
+
+    // Subtle vertical X=500 midline reference when visible inside the crop
+    if (xMinN < 500 && xMaxN > 500) {
+      const midX = ((500 - xMinN) / spanX) * width;
+      ctx.beginPath();
+      ctx.setLineDash([4, 6]);
+      ctx.strokeStyle = 'rgba(72, 240, 178, 0.36)';
+      ctx.lineWidth = 1;
+      ctx.moveTo(midX, topY + fontSize);
+      ctx.lineTo(midX, height - 6);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  } else {
+    const topY = Math.max(14, Math.round(fontSize * 0.95));
+    drawBadge('LATERAL', 8, topY, 'left');
+  }
+
+  // Horizontal global Y10..Y90 ticks on left & right margins (never obstructing central anatomy)
+  const tickFontSize = Math.max(10, Math.round(fontSize * 0.86));
+  ctx.font = `700 ${tickFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  for (let yPct = 10; yPct <= 90; yPct += 10) {
+    const yGlobal = yPct * 10;
+    if (yGlobal < yMinN + 15 || yGlobal > yMaxN - 15) continue;
+
+    const py = Math.round(((yGlobal - yMinN) / spanY) * height);
+    const label = `Y${yPct}`;
+
+    // Short edge tick marks + faint guide dashes near borders
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.82)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(0, py);
+    ctx.lineTo(10, py);
+    ctx.moveTo(width - 10, py);
+    ctx.lineTo(width, py);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.22)';
+    ctx.setLineDash([2, 8]);
+    ctx.beginPath();
+    ctx.moveTo(42, py);
+    ctx.lineTo(width - 42, py);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Compact dark pill behind left/right Y labels for readability on both bright & negative views
+    const lw = ctx.measureText(label).width + 6;
+    const lh = tickFontSize + 4;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+    ctx.fillRect(11, py - lh / 2, lw, lh);
+    ctx.fillRect(width - 11 - lw, py - lh / 2, lw, lh);
+
+    ctx.fillStyle = '#FDE047';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, 14, py + 0.5);
+    ctx.textAlign = 'right';
+    ctx.fillText(label, width - 14, py + 0.5);
+  }
+
+  ctx.restore();
+}
+
+function encodeApiGrayscaleCanvas(
+  gray: Uint8Array,
+  width: number,
+  height: number,
+  cropBox: [number, number, number, number],
+  projection: 'AP' | 'Lateral',
+  jpegQuality = MICRO_PHASE_JPEG_QUALITY
+): { dataUrl: string; base64Data: string; width: number; height: number } {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Tu navegador no permite crear un contexto Canvas 2D para micro-fases.');
+  }
+  const imgData = ctx.createImageData(width, height);
+  const dst = imgData.data;
+  for (let p = 0, i = 0; p < gray.length; p++, i += 4) {
+    const v = gray[p];
+    dst[i] = v;
+    dst[i + 1] = v;
+    dst[i + 2] = v;
+    dst[i + 3] = 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+
+  // Overlay anatomical orientation & Y10..Y90 coordinate ruler ONLY on API-bound canvases
+  drawApiAnatomicalRulerOverlay(ctx, width, height, cropBox, projection);
+
+  const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+  return {
+    dataUrl,
+    base64Data: extractBase64FromDataUrl(dataUrl),
+    width,
+    height,
+  };
+}
+
+function extractCropLuminance(
+  img: HTMLImageElement,
+  cropBox: [number, number, number, number],
+  targetMaxSidePx: number
+): { cleanGray: Uint8Array; width: number; height: number } {
+  const natW = img.naturalWidth || img.width;
+  const natH = img.naturalHeight || img.height;
+  const [yMinN, xMinN, yMaxN, xMaxN] = cropBox;
+
+  const sx = Math.max(0, Math.round((xMinN / 1000) * natW));
+  const sy = Math.max(0, Math.round((yMinN / 1000) * natH));
+  const sw = Math.max(32, Math.min(natW - sx, Math.round(((xMaxN - xMinN) / 1000) * natW)));
+  const sh = Math.max(32, Math.min(natH - sy, Math.round(((yMaxN - yMinN) / 1000) * natH)));
+
+  const longest = Math.max(sw, sh);
+  const scale = Math.min(3.0, targetMaxSidePx / longest);
+  const outW = Math.min(targetMaxSidePx, Math.max(256, Math.round(sw * scale)));
+  const outH = Math.min(targetMaxSidePx, Math.max(256, Math.round(sh * scale)));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    throw new Error('No se pudo generar el recorte de micro-fase en Canvas 2D.');
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, outW, outH);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+
+  const rgba = ctx.getImageData(0, 0, outW, outH).data;
+  const cleanGray = extractDeMoiredLuminance(rgba, outW, outH);
+  return { cleanGray, width: outW, height: outH };
+}
+
+/**
+ * Builds 1 lightweight optically-specialized image (768px–896px, JPEG 0.85) with
+ * anti-moiré luminance and internal API-only anatomical ruler for each active micro-phase.
+ */
+export async function prepareMicroPhaseAssets(
+  apDataUrl: string,
+  context: ClinicalContext,
+  lateralDataUrl?: string
+): Promise<MicroPhaseAssets> {
+  const [apImg, lateralImg] = await Promise.all([
+    loadHtmlImage(apDataUrl),
+    lateralDataUrl ? loadHtmlImage(lateralDataUrl) : Promise.resolve(null),
+  ]);
+
+  const fullBox: [number, number, number, number] = [0, 0, 1000, 1000];
+
+  // Shared 896px AP de-moired base for Phase 1, Phase 6 & numerical basal density audit
+  const { cleanGray: apBaseGray, width: apW, height: apH } = extractCropLuminance(
+    apImg,
+    fullBox,
+    896
+  );
+
+  // Compute numerical basal density audit on clean luminance BEFORE any ruler overlay
+  const metricasBasales = computeBasalDensityAudit(apBaseGray, apW, apH);
+
+  // PHASE 1 (Always): AP CLAHE Overview (896px, JPEG 0.85) for vertebral calibration
+  const p1Clahe = applyClahe(apBaseGray, apW, apH, 8, 8, 2.6);
+  const p1Sharp = applyUnsharpMask(p1Clahe, apW, apH, 0.72);
+  const p1Encoded = encodeApiGrayscaleCanvas(p1Sharp, apW, apH, fullBox, 'AP');
+  const overviewCalib: MicroPhaseImageAsset = {
+    id: 'mf1-overview-calib',
+    phase: 1,
+    label: 'Panorámica AP · CLAHE + Regla Vertebral',
+    projection: 'AP',
+    modality: 'CLAHE',
+    base64Data: p1Encoded.base64Data,
+    mimeType: 'image/jpeg',
+    width: p1Encoded.width,
+    height: p1Encoded.height,
+    cropBox: fullBox,
+  };
+
+  // PHASE 6 (Always): AP Parenchymal Window (brightness +18%, contrast -22%, gamma 0.92, 896px)
+  const p6Gray = new Uint8Array(apBaseGray.length);
+  for (let i = 0; i < apBaseGray.length; i++) {
+    const gammaVal = Math.pow(apBaseGray[i] / 255, 0.92) * 255;
+    const adjusted = ((gammaVal - 128) * 0.78 + 128) * 1.18;
+    p6Gray[i] = clampByte(adjusted);
+  }
+  const p6Encoded = encodeApiGrayscaleCanvas(p6Gray, apW, apH, fullBox, 'AP');
+  const parenchymaOverview: MicroPhaseImageAsset = {
+    id: 'mf6-parenchyma-overview',
+    phase: 6,
+    label: 'Panorámica AP · Ventana Parenquimatosa',
+    projection: 'AP',
+    modality: 'Parénquima',
+    base64Data: p6Encoded.base64Data,
+    mimeType: 'image/jpeg',
+    width: p6Encoded.width,
+    height: p6Encoded.height,
+    cropBox: fullBox,
+  };
+
+  // Determine conditional device triggers
+  const checked = new Set(context.dispositivosPresentes ?? []);
+  const support = context.soporteRespiratorio || 'Sin apoyo';
+
+  const needPhase2Airway = checked.has('tet') || support === 'VMI' || support === 'VAFO';
+  const needPhase3ClavicleVcs =
+    checked.has('picc') ||
+    checked.has('cvc_arrow') ||
+    checked.has('cvc_broviac') ||
+    checked.has('ecmo');
+  const needPhase4LumbarUmbilical =
+    checked.has('cvu') || checked.has('cau') || checked.has('picc') || checked.has('prisma');
+  const needPhase5TubesDrain =
+    checked.has('sonda_gastrica') || checked.has('drenaje_pleural') || checked.has('otros');
+
+  // PHASE 2 (Conditional: VMI, VAFO, TET): y 0%..52%, x 12%..88%
+  // High exposure (brightness +14%, contrast +48%, gamma 0.82) + partial negative inversion
+  let airwayCrop: MicroPhaseImageAsset | undefined;
+  if (needPhase2Airway) {
+    const box: [number, number, number, number] = [0, 120, 520, 880];
+    const { cleanGray, width, height } = extractCropLuminance(apImg, box, 768);
+    const highExp = new Uint8Array(cleanGray.length);
+    for (let i = 0; i < cleanGray.length; i++) {
+      const gammaVal = Math.pow(cleanGray[i] / 255, 0.82) * 255;
+      highExp[i] = clampByte(((gammaVal - 128) * 1.48 + 128) * 1.14);
+    }
+    const sharp = applyUnsharpMask(highExp, width, height, 0.85);
+    // Partial negative inversion (75% inverted + 25% softened mid-tone anchor) preserving clavicles & TET walls
+    const partialNeg = new Uint8Array(sharp.length);
+    for (let i = 0; i < sharp.length; i++) {
+      const inv = 255 - sharp[i];
+      partialNeg[i] = clampByte(inv * 0.8 + (240 - sharp[i] * 0.72) * 0.2);
+    }
+    const encoded = encodeApiGrayscaleCanvas(partialNeg, width, height, box, 'AP');
+    airwayCrop = {
+      id: 'mf2-airway-crop',
+      phase: 2,
+      label: 'Recorte Vía Aérea, TET y Clavículas (Exposición Alta + Negativo Parcial)',
+      projection: 'AP',
+      modality: 'Negativo Parcial',
+      base64Data: encoded.base64Data,
+      mimeType: 'image/jpeg',
+      width: encoded.width,
+      height: encoded.height,
+      cropBox: box,
+    };
+  }
+
+  // PHASE 3 (Conditional: PICC, Arrow, Broviac, ECMO): y 4%..58%, x 6%..94%
+  // Bone underexposure (brightness -14%, gamma 1.45) + CLAHE 12×12 + tubular White Top-Hat
+  let clavicleVcsCrop: MicroPhaseImageAsset | undefined;
+  if (needPhase3ClavicleVcs) {
+    const box: [number, number, number, number] = [40, 60, 580, 940];
+    const { cleanGray, width, height } = extractCropLuminance(apImg, box, 832);
+    const underExp = new Uint8Array(cleanGray.length);
+    for (let i = 0; i < cleanGray.length; i++) {
+      const gammaVal = Math.pow(cleanGray[i] / 255, 1.45) * 255;
+      underExp[i] = clampByte(gammaVal * 0.86);
+    }
+    const clahe12 = applyClahe(underExp, width, height, 12, 12, 2.8);
+    const topHatTubular = applyTubularWhiteTopHat(clahe12, width, height, 3, 1.15);
+    const encoded = encodeApiGrayscaleCanvas(topHatTubular, width, height, box, 'AP');
+    clavicleVcsCrop = {
+      id: 'mf3-clavicle-vcs-crop',
+      phase: 3,
+      label: 'Recorte Clavículas y VCS (Subexposición Ósea + CLAHE 12×12 + Top-Hat Tubular)',
+      projection: 'AP',
+      modality: 'CLAHE 12×12 + Top-Hat',
+      base64Data: encoded.base64Data,
+      mimeType: 'image/jpeg',
+      width: encoded.width,
+      height: encoded.height,
+      cropBox: box,
+    };
+  }
+
+  // PHASE 4 (Conditional: CVU, CAU, PICC, PRISMA): y 35%..94%, x 18%..82%
+  // Bone underexposure (gamma 1.45) + CLAHE 12×12
+  let lumbarUmbilicalCrop: MicroPhaseImageAsset | undefined;
+  if (needPhase4LumbarUmbilical) {
+    const box: [number, number, number, number] = [350, 180, 940, 820];
+    const { cleanGray, width, height } = extractCropLuminance(apImg, box, 832);
+    const underExp = new Uint8Array(cleanGray.length);
+    for (let i = 0; i < cleanGray.length; i++) {
+      const gammaVal = Math.pow(cleanGray[i] / 255, 1.45) * 255;
+      underExp[i] = clampByte(gammaVal * 0.92);
+    }
+    const clahe12 = applyClahe(underExp, width, height, 12, 12, 2.8);
+    const sharpened = applyUnsharpMask(clahe12, width, height, 0.8);
+    const encoded = encodeApiGrayscaleCanvas(sharpened, width, height, box, 'AP');
+    lumbarUmbilicalCrop = {
+      id: 'mf4-lumbar-umbilical-crop',
+      phase: 4,
+      label: 'Recorte Eje Lumbar y Umbilical T8–L5 (Subexposición Ósea + CLAHE 12×12)',
+      projection: 'AP',
+      modality: 'CLAHE 12×12',
+      base64Data: encoded.base64Data,
+      mimeType: 'image/jpeg',
+      width: encoded.width,
+      height: encoded.height,
+      cropBox: box,
+    };
+  }
+
+  // PHASE 5 (Conditional: Sonda gástrica, Drenaje pleural, Otros): y 25%..85%, x 10%..90% in CLAHE
+  let tubesDrainCrop: MicroPhaseImageAsset | undefined;
+  if (needPhase5TubesDrain) {
+    const box: [number, number, number, number] = [250, 100, 850, 900];
+    const { cleanGray, width, height } = extractCropLuminance(apImg, box, 800);
+    const clahe = applyClahe(cleanGray, width, height, 8, 8, 2.6);
+    const sharpened = applyUnsharpMask(clahe, width, height, 0.7);
+    const encoded = encodeApiGrayscaleCanvas(sharpened, width, height, box, 'AP');
+    tubesDrainCrop = {
+      id: 'mf5-tubes-drain-crop',
+      phase: 5,
+      label: 'Recorte Sondas Gástricas y Drenajes (CLAHE)',
+      projection: 'AP',
+      modality: 'CLAHE',
+      base64Data: encoded.base64Data,
+      mimeType: 'image/jpeg',
+      width: encoded.width,
+      height: encoded.height,
+      cropBox: box,
+    };
+  }
+
+  // PHASE 7 (Conditional: Lateral / Rayo Horizontal attached): 896px soft CLAHE
+  let lateralCrop: MicroPhaseImageAsset | undefined;
+  if (lateralImg) {
+    const { cleanGray, width, height } = extractCropLuminance(lateralImg, fullBox, 896);
+    const claheSoft = applyClahe(cleanGray, width, height, 8, 8, 1.8);
+    const encoded = encodeApiGrayscaleCanvas(claheSoft, width, height, fullBox, 'Lateral');
+    lateralCrop = {
+      id: 'mf7-lateral-crop',
+      phase: 7,
+      label: 'Proyección Lateral / Rayo Horizontal (CLAHE Suave)',
+      projection: 'Lateral',
+      modality: 'CLAHE Suave',
+      base64Data: encoded.base64Data,
+      mimeType: 'image/jpeg',
+      width: encoded.width,
+      height: encoded.height,
+      cropBox: fullBox,
+    };
+  }
+
+  return {
+    overviewCalib,
+    ...(airwayCrop ? { airwayCrop } : {}),
+    ...(clavicleVcsCrop ? { clavicleVcsCrop } : {}),
+    ...(lumbarUmbilicalCrop ? { lumbarUmbilicalCrop } : {}),
+    ...(tubesDrainCrop ? { tubesDrainCrop } : {}),
+    parenchymaOverview,
+    ...(lateralCrop ? { lateralCrop } : {}),
+    metricasBasales,
+    hasLateral: Boolean(lateralCrop),
+  };
+}
+
