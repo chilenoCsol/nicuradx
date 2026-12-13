@@ -1,38 +1,18 @@
-import {
-  GoogleGenAI,
-  PartMediaResolutionLevel,
-  ThinkingLevel,
-  Type,
-  type Part,
-} from '@google/genai';
+import { GoogleGenAI, Type, type Part } from '@google/genai';
 
-const FREE_MODEL_ID = 'gemini-4-hydrogen';
-const FREE_MODEL_DISPLAY_NAME = 'Gemini 4 Hydrogen (Gratuito)';
-const FALLBACK_MODEL_ID = 'gemini-2.5-flash';
-const FALLBACK_MODEL_DISPLAY_NAME = 'Gemini 2.5 Flash (Respaldo gratuito)';
-const LITE_FALLBACK_MODEL_ID = 'gemini-2.5-flash-lite';
-const LITE_FALLBACK_MODEL_DISPLAY_NAME = 'Gemini 2.5 Flash Lite (Respaldo gratuito)';
-
-// Stateless free-tier cascade order: on 429/503 wait 2.5 s and move immediately to next model
-const FREE_MODEL_CASCADE = [
-  {
-    id: FREE_MODEL_ID,
-    displayName: FREE_MODEL_DISPLAY_NAME,
-    supportsV3Controls: true,
-  },
-  {
-    id: FALLBACK_MODEL_ID,
-    displayName: FALLBACK_MODEL_DISPLAY_NAME,
-    supportsV3Controls: false,
-  },
-  {
-    id: LITE_FALLBACK_MODEL_ID,
-    displayName: LITE_FALLBACK_MODEL_DISPLAY_NAME,
-    supportsV3Controls: false,
-  },
+const FREE_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-3-flash-preview',
 ] as const;
 
-const CASCADE_FAILOVER_DELAY_MS = 2500;
+const MODEL_DISPLAY_NAMES: Record<string, string> = {
+  'gemini-2.5-flash': 'Gemini 2.5 Flash (Gratuito)',
+  'gemini-2.5-flash-lite': 'Gemini 2.5 Flash Lite (Respaldo gratuito)',
+  'gemini-3-flash-preview': 'Gemini 3 Flash Preview (Respaldo gratuito)',
+};
+
+const CASCADE_SATURATION_DELAY_MS = 1500;
 
 const JSON_HEADERS = {
   'Content-Type': 'application/json',
@@ -792,24 +772,31 @@ function enforceMaxWords(raw: string, maxWords = 250): string {
 }
 
 // ============================================================================
-// GEMINI CLIENT, ERROR TRANSLATION & FREE-TIER 3-MODEL CASCADE
+// GEMINI CLIENT, TRANSPARENT DIAGNOSTICS & FREE-TIER MODEL CASCADE
 // ============================================================================
+
+class PhaseCascadeError extends Error {
+  httpStatus: number;
+  attempts: string[];
+
+  constructor(message: string, httpStatus: number, attempts: string[]) {
+    super(message);
+    this.name = 'PhaseCascadeError';
+    this.httpStatus = httpStatus;
+    this.attempts = attempts;
+  }
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    throw new Error(
-      'No se encontró la clave GEMINI_API_KEY en el servidor. Configura GEMINI_API_KEY en las variables de entorno.'
+    throw new PhaseCascadeError(
+      'Falta la variable de entorno GEMINI_API_KEY en el servidor (Netlify / Node).',
+      500,
+      []
     );
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
 }
 
 function sleep(ms: number): Promise<void> {
@@ -846,95 +833,45 @@ function extractErrorInfo(err: unknown): {
   return { status, apiStatus, message };
 }
 
-function isRetryableOverloadError(err: unknown): boolean {
-  const { status, apiStatus, message } = extractErrorInfo(err);
-  if (status === 503 || status === 502 || status === 504) return true;
-  if (apiStatus && /UNAVAILABLE|OVERLOADED|INTERNAL/i.test(apiStatus)) return true;
-  return /503|UNAVAILABLE|overload|high demand|temporarily unavailable|service unavailable|ECONNRESET|ETIMEDOUT|socket hang up/i.test(
-    message
-  );
-}
-
-function isRateLimitError(err: unknown): boolean {
-  const { status, apiStatus, message } = extractErrorInfo(err);
-  if (status === 429) return true;
-  if (apiStatus && /RESOURCE_EXHAUSTED/i.test(apiStatus)) return true;
-  return /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(message);
-}
-
-function toUserFriendlySpanishError(err: unknown): {
+function isCascadeFailoverError(err: unknown): {
+  shouldFailover: boolean;
+  isSaturation: boolean;
   httpStatus: number;
-  userMessage: string;
 } {
   const { status, apiStatus, message } = extractErrorInfo(err);
   const combined = `${status ?? ''} ${apiStatus ?? ''} ${message}`;
 
+  if (status === 429 || /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(combined)) {
+    return { shouldFailover: true, isSaturation: true, httpStatus: 429 };
+  }
   if (
     status === 503 ||
     status === 502 ||
     status === 504 ||
-    /503|UNAVAILABLE|overload|high demand|temporarily unavailable|service unavailable|ETIMEDOUT|ECONNRESET/i.test(
+    /503|502|504|UNAVAILABLE|overload|high demand|temporarily unavailable|service unavailable/i.test(
       combined
     )
   ) {
-    return {
-      httpStatus: 503,
-      userMessage:
-        'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.',
-    };
+    return { shouldFailover: true, isSaturation: true, httpStatus: status ?? 503 };
   }
-
-  if (status === 429 || /429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(combined)) {
-    return {
-      httpStatus: 429,
-      userMessage:
-        'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.',
-    };
+  if (status === 404 || /404|NOT_FOUND|not found|is not found/i.test(combined)) {
+    return { shouldFailover: true, isSaturation: false, httpStatus: 404 };
   }
-
-  if (
-    status === 401 ||
-    status === 403 ||
-    /PERMISSION_DENIED|UNAUTHENTICATED|API_KEY|GEMINI_API_KEY/i.test(combined)
-  ) {
-    return {
-      httpStatus: 503,
-      userMessage:
-        'El servicio de análisis no está disponible temporalmente por configuración del servidor. Inténtalo nuevamente más tarde.',
-    };
+  if (status === 400 || /400|INVALID_ARGUMENT/i.test(combined)) {
+    return { shouldFailover: true, isSaturation: false, httpStatus: 400 };
   }
-
-  if (status === 413 || /payload too large|entity too large|413/i.test(combined)) {
-    return {
-      httpStatus: 413,
-      userMessage:
-        'Las imágenes enviadas superan el tamaño máximo permitido. Intenta cargar una captura más liviana.',
-    };
+  if (status === 500 || /500|INTERNAL/i.test(combined)) {
+    return { shouldFailover: true, isSaturation: true, httpStatus: 500 };
   }
-
-  if (status === 400 || /INVALID_ARGUMENT/i.test(combined)) {
-    return {
-      httpStatus: 400,
-      userMessage:
-        'No se pudieron procesar las imágenes enviadas. Verifica que los archivos sean radiografías válidas e inténtalo nuevamente.',
-    };
+  if (/Respuesta JSON vac[ií]a/i.test(message)) {
+    return { shouldFailover: true, isSaturation: false, httpStatus: 502 };
   }
 
   return {
-    httpStatus: 500,
-    userMessage:
-      'No se pudo completar el análisis radiológico por un inconveniente temporal. Por favor, presiona Reintentar en unos segundos.',
+    shouldFailover: false,
+    isSaturation: false,
+    httpStatus: typeof status === 'number' && status >= 400 && status <= 599 ? status : 500,
   };
-}
-
-function stripPartMediaResolution(parts: Part[]): Part[] {
-  return parts.map((part) => {
-    if ('mediaResolution' in part) {
-      const { mediaResolution: _unused, ...rest } = part;
-      return rest;
-    }
-    return part;
-  });
 }
 
 function parseJsonModelOutput(raw: string | undefined): Record<string, unknown> | null {
@@ -965,76 +902,72 @@ function parseJsonModelOutput(raw: string | undefined): Record<string, unknown> 
 
 async function generatePhaseWithFreeCascade(params: {
   ai: GoogleGenAI;
-  phaseLabel: string;
+  phaseNumber: 1 | 2 | 3 | 4;
   parts: Part[];
   systemInstruction: string;
   responseSchema: Record<string, unknown>;
-  thinkingLevel?: ThinkingLevel;
 }): Promise<{
   parsed: Record<string, unknown>;
   modelId: string;
   modelUsed: string;
 }> {
-  const { ai, phaseLabel, parts, systemInstruction, responseSchema, thinkingLevel } = params;
-  const fallbackParts = stripPartMediaResolution(parts);
-  let lastError: unknown = null;
+  const { ai, phaseNumber, parts, systemInstruction, responseSchema } = params;
+  const attemptDetails: string[] = [];
+  let lastHttpStatus = 500;
+  let lastRawMessage = 'Error desconocido en Gemini API.';
 
-  for (let idx = 0; idx < FREE_MODEL_CASCADE.length; idx++) {
-    const candidate = FREE_MODEL_CASCADE[idx];
-    const hasNextCandidate = idx < FREE_MODEL_CASCADE.length - 1;
+  for (let idx = 0; idx < FREE_MODELS.length; idx++) {
+    const modelId = FREE_MODELS[idx];
+    const hasNextCandidate = idx < FREE_MODELS.length - 1;
 
     try {
       const response = await ai.models.generateContent({
-        model: candidate.id,
-        contents: { parts: candidate.supportsV3Controls ? parts : fallbackParts },
+        model: modelId,
+        contents: { parts },
         config: {
           seed: 42,
           systemInstruction,
           responseMimeType: 'application/json',
           responseSchema,
-          ...(candidate.supportsV3Controls
-            ? {
-                thinkingConfig: {
-                  thinkingLevel: thinkingLevel ?? ThinkingLevel.LOW,
-                },
-              }
-            : {}),
         },
       });
 
       const parsed = parseJsonModelOutput(response.text);
       if (!parsed) {
-        throw new Error(`Respuesta JSON vacía o incompleta del modelo ${candidate.id}.`);
+        throw new Error(`Respuesta JSON vacía o incompleta del modelo ${modelId}.`);
       }
 
       return {
         parsed,
-        modelId: candidate.id,
-        modelUsed: candidate.displayName,
+        modelId,
+        modelUsed: MODEL_DISPLAY_NAMES[modelId] ?? modelId,
       };
     } catch (err: unknown) {
-      lastError = err;
-      const retryable = isRateLimitError(err) || isRetryableOverloadError(err);
-      if (!retryable || !hasNextCandidate) {
-        if (!hasNextCandidate) {
-          console.warn(
-            `[${phaseLabel}] Último modelo gratuito (${candidate.id}) falló:`,
-            extractErrorInfo(err).message
-          );
-        }
-        throw err;
+      const info = extractErrorInfo(err);
+      const failover = isCascadeFailoverError(err);
+      lastHttpStatus = failover.httpStatus;
+      lastRawMessage = info.message;
+
+      const attemptLabel = `${modelId} (HTTP ${failover.httpStatus}${info.apiStatus ? ` ${info.apiStatus}` : ''}): ${info.message}`;
+      attemptDetails.push(attemptLabel);
+      console.warn(`[analyze-radiograph:fase${phaseNumber}] Falló ${attemptLabel}`);
+
+      if (!failover.shouldFailover || !hasNextCandidate) {
+        break;
       }
 
-      const info = extractErrorInfo(err);
-      const nextModel = FREE_MODEL_CASCADE[idx + 1];
-      console.warn(
-        `[${phaseLabel}] ${candidate.id} devolvió ${info.status ?? info.apiStatus ?? '429/503'}. Esperando ${CASCADE_FAILOVER_DELAY_MS} ms para probar ${nextModel.id}...`
-      );
-      await sleep(CASCADE_FAILOVER_DELAY_MS);
+      if (failover.isSaturation) {
+        await sleep(CASCADE_SATURATION_DELAY_MS);
+      }
     }
   }
 
-  throw lastError ?? new Error('No se pudo completar la fase con los modelos gratuitos disponibles.');
+  const diagnosticMessage =
+    attemptDetails.length > 1
+      ? `[Fase ${phaseNumber} · HTTP ${lastHttpStatus}] ${lastRawMessage} — Intentos: ${attemptDetails.join(' | ')}`
+      : `[Fase ${phaseNumber} · HTTP ${lastHttpStatus}] ${lastRawMessage}`;
+
+  throw new PhaseCascadeError(diagnosticMessage, lastHttpStatus, attemptDetails);
 }
 
 function isValidImageAsset(asset?: PhasedImageAssetInput): asset is PhasedImageAssetInput {
@@ -1081,9 +1014,6 @@ async function handlePhase1(
       mimeType: body.apClaheOverview.mimeType || 'image/jpeg',
       data: body.apClaheOverview.base64Data,
     },
-    mediaResolution: {
-      level: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
-    },
   });
   totalBytes += estimateBase64Bytes(body.apClaheOverview.base64Data);
   imagesSent += 1;
@@ -1097,9 +1027,6 @@ async function handlePhase1(
       inlineData: {
         mimeType: body.airwayZoomNeg.mimeType || 'image/jpeg',
         data: body.airwayZoomNeg.base64Data,
-      },
-      mediaResolution: {
-        level: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
       },
     });
     totalBytes += estimateBase64Bytes(body.airwayZoomNeg.base64Data);
@@ -1121,11 +1048,10 @@ DEVUELVE JSON PLANO (4 claves STRING):
 
   const { parsed, modelId, modelUsed } = await generatePhaseWithFreeCascade({
     ai,
-    phaseLabel: 'analyze-radiograph:fase1',
+    phaseNumber: 1,
     parts,
     systemInstruction: PHASE1_SYSTEM_INSTRUCTION,
     responseSchema: PHASE1_SCHEMA,
-    thinkingLevel: ThinkingLevel.LOW,
   });
 
   const phase1Result: Phase1Result = {
@@ -1171,8 +1097,8 @@ async function handlePhase2(
           anotaciones_fase2_json: '[]',
         },
         meta: {
-          modelId: FREE_MODEL_ID,
-          modelUsed: FREE_MODEL_DISPLAY_NAME,
+          modelId: FREE_MODELS[0],
+          modelUsed: MODEL_DISPLAY_NAMES[FREE_MODELS[0]],
           imagesSent: 0,
           totalImageKB: 0,
         },
@@ -1194,9 +1120,6 @@ async function handlePhase2(
         mimeType: body.vascularZoomClahe.mimeType || 'image/jpeg',
         data: body.vascularZoomClahe.base64Data,
       },
-      mediaResolution: {
-        level: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
-      },
     });
     totalBytes += estimateBase64Bytes(body.vascularZoomClahe.base64Data);
     imagesSent += 1;
@@ -1212,9 +1135,6 @@ async function handlePhase2(
         mimeType: body.gastricZoomClahe.mimeType || 'image/jpeg',
         data: body.gastricZoomClahe.base64Data,
       },
-      mediaResolution: {
-        level: PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
-      },
     });
     totalBytes += estimateBase64Bytes(body.gastricZoomClahe.base64Data);
     imagesSent += 1;
@@ -1224,7 +1144,7 @@ async function handlePhase2(
     return {
       statusCode: 400,
       payload: {
-        error: 'Faltan los recortes dirigidos de dispositivos para ejecutar la Fase 2.',
+        error: '[Fase 2 · HTTP 400] Faltan los recortes dirigidos de dispositivos para ejecutar la Fase 2.',
       },
     };
   }
@@ -1248,11 +1168,10 @@ DEVUELVE JSON PLANO (3 claves STRING):
 
   const { parsed, modelId, modelUsed } = await generatePhaseWithFreeCascade({
     ai,
-    phaseLabel: 'analyze-radiograph:fase2',
+    phaseNumber: 2,
     parts,
     systemInstruction: PHASE2_SYSTEM_INSTRUCTION,
     responseSchema: PHASE2_SCHEMA,
-    thinkingLevel: ThinkingLevel.LOW,
   });
 
   const phase2Result: Phase2Result = {
@@ -1305,9 +1224,6 @@ async function handlePhase3(
       mimeType: body.apParenchymaOverview.mimeType || 'image/jpeg',
       data: body.apParenchymaOverview.base64Data,
     },
-    mediaResolution: {
-      level: PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM,
-    },
   });
   totalBytes += estimateBase64Bytes(body.apParenchymaOverview.base64Data);
   imagesSent += 1;
@@ -1321,9 +1237,6 @@ async function handlePhase3(
       inlineData: {
         mimeType: body.basalZoomParenchyma.mimeType || 'image/jpeg',
         data: body.basalZoomParenchyma.base64Data,
-      },
-      mediaResolution: {
-        level: PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM,
       },
     });
     totalBytes += estimateBase64Bytes(body.basalZoomParenchyma.base64Data);
@@ -1339,9 +1252,6 @@ async function handlePhase3(
       inlineData: {
         mimeType: body.lateralOverview.mimeType || 'image/jpeg',
         data: body.lateralOverview.base64Data,
-      },
-      mediaResolution: {
-        level: PartMediaResolutionLevel.MEDIA_RESOLUTION_MEDIUM,
       },
     });
     totalBytes += estimateBase64Bytes(body.lateralOverview.base64Data);
@@ -1373,11 +1283,10 @@ DEVUELVE JSON PLANO (5 claves STRING):
 
   const { parsed, modelId, modelUsed } = await generatePhaseWithFreeCascade({
     ai,
-    phaseLabel: 'analyze-radiograph:fase3',
+    phaseNumber: 3,
     parts,
     systemInstruction: PHASE3_SYSTEM_INSTRUCTION,
     responseSchema: PHASE3_SCHEMA,
-    thinkingLevel: ThinkingLevel.LOW,
   });
 
   const phase3Result: Phase3Result = {
@@ -1487,11 +1396,10 @@ INSTRUCCIONES DE SALIDA JSON PLANA (10 claves STRING; lenguaje médico radiológ
 
   const { parsed, modelId, modelUsed } = await generatePhaseWithFreeCascade({
     ai,
-    phaseLabel: 'analyze-radiograph:fase4',
+    phaseNumber: 4,
     parts: [{ text: clinicalSynthesisPrompt }],
     systemInstruction: PHASE4_SYSTEM_INSTRUCTION,
     responseSchema: FINAL_RESPONSE_SCHEMA,
-    thinkingLevel: ThinkingLevel.LOW,
   });
 
   const cleanField = (val: unknown, fallback: string) => {
@@ -1621,7 +1529,7 @@ INSTRUCCIONES DE SALIDA JSON PLANA (10 claves STRING; lenguaje médico radiológ
         imagesSent: 0,
         imageTransmissionOk: true,
         lateralIncluded: lateralDetected,
-        thinkingLevel: modelId === FREE_MODEL_ID ? ThinkingLevel.LOW : 'DEFAULT',
+        thinkingLevel: 'STANDARD',
         mediaResolution: 'PHASED_4_STAGE',
         annotationsCount: criticalAnnotations.length,
         pythonPixelAudit: false,
@@ -1641,7 +1549,7 @@ export async function processAnalyzeRadiographRequest(
     if (!body || typeof body !== 'object') {
       return {
         statusCode: 400,
-        payload: { error: 'Solicitud inválida para análisis radiológico.' },
+        payload: { error: '[HTTP 400] Solicitud inválida para análisis radiológico.' },
       };
     }
 
@@ -1661,19 +1569,38 @@ export async function processAnalyzeRadiographRequest(
           statusCode: 400,
           payload: {
             error:
-              'Fase de análisis no especificada o inválida. Actualiza la aplicación e inténtalo nuevamente.',
+              '[HTTP 400] Fase de análisis no especificada o inválida. Actualiza la aplicación e inténtalo nuevamente.',
           },
         };
     }
   } catch (error: unknown) {
+    const phaseTag = body?.phase ? `Fase ${body.phase}` : 'Solicitud';
+
+    if (error instanceof PhaseCascadeError) {
+      console.warn(`[analyze-radiograph] Error final ${phaseTag}:`, error.message);
+      return {
+        statusCode: error.httpStatus,
+        payload: {
+          error: error.message,
+          httpStatus: error.httpStatus,
+          attempts: error.attempts,
+        },
+      };
+    }
+
     const technical = extractErrorInfo(error);
-    console.warn(
-      `[analyze-radiograph] Error final Fase ${body?.phase ?? '?'} (${technical.status ?? technical.apiStatus ?? 'ERR'}): ${technical.message}`
-    );
-    const { httpStatus, userMessage } = toUserFriendlySpanishError(error);
+    const httpStatus =
+      typeof technical.status === 'number' && technical.status >= 400 && technical.status <= 599
+        ? technical.status
+        : 500;
+    const exactMessage = `[${phaseTag} · HTTP ${httpStatus}${technical.apiStatus ? ` ${technical.apiStatus}` : ''}] ${technical.message}`;
+    console.warn(`[analyze-radiograph] Error final ${phaseTag}:`, exactMessage);
     return {
       statusCode: httpStatus,
-      payload: { error: userMessage },
+      payload: {
+        error: exactMessage,
+        httpStatus,
+      },
     };
   }
 }

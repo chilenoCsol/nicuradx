@@ -549,7 +549,7 @@ export async function generateInstitutionalPdf({
 
   // === DISCREET STANDARD ENGINE NOTICE BAR ===
   const engineNotice =
-    'Lectura generada con motor estándar gratuito (gemini-4-hydrogen) - confirmar hallazgos sutiles y posiciones de catéteres directamente en monitor PACS.';
+    'Lectura generada con motor estándar gratuito (gemini-2.5-flash) - confirmar hallazgos sutiles y posiciones de catéteres directamente en monitor PACS.';
   const noticeLines = measureWrappedLines(engineNotice, contentW - 8, 'helvetica', 'normal', 7.6);
   const noticeLineStep = 7.6 * PT_TO_MM * 1.38;
   const noticeBoxH = noticeLines.length * noticeLineStep + 4.2;

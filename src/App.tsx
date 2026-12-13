@@ -46,10 +46,10 @@ const INITIAL_CONTEXT: ClinicalContext = {
 
 const HISTORY_STORAGE_KEY = 'nicu_radx_history_v1';
 
-// Strategic anti-saturation cooldowns between independent phase calls (~65–75 s total)
-const PHASE1_COOLDOWN_MS = 17_000;
-const PHASE2_COOLDOWN_MS = 17_000;
-const PHASE3_COOLDOWN_MS = 16_000;
+// Strategic anti-saturation cooldowns between independent phase calls (15 s between phases)
+const PHASE1_COOLDOWN_MS = 15_000;
+const PHASE2_COOLDOWN_MS = 15_000;
+const PHASE3_COOLDOWN_MS = 15_000;
 
 // Isolated per-phase automatic retry waits on transient HTTP 429/502/503/504
 const PHASE_RETRY_DELAYS_MS = [14_000, 22_000] as const;
@@ -247,65 +247,32 @@ export function App() {
       });
 
       const rawBody = await response.text();
+      const phaseLabel =
+        typeof requestBody.phase === 'number' ? `Fase ${requestBody.phase}` : 'Análisis';
       let payload: Record<string, unknown> = {};
       try {
         payload = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
       } catch {
+        const snippet = rawBody.trim().replace(/\s+/g, ' ').slice(0, 320);
         if (!response.ok) {
-          if (response.status === 503 || response.status === 502 || response.status === 504) {
-            throw new PhaseHttpError(
-              'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.',
-              response.status
-            );
-          }
-          if (response.status === 429) {
-            throw new PhaseHttpError(
-              'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.',
-              response.status
-            );
-          }
-          if (response.status === 413) {
-            throw new PhaseHttpError(
-              'Las imágenes enviadas superan el tamaño máximo permitido. Intenta cargar una captura más liviana.',
-              response.status
-            );
-          }
           throw new PhaseHttpError(
-            'El servidor de análisis presentó un inconveniente temporal. Por favor, presiona Reintentar en unos segundos.',
+            `[${phaseLabel} · HTTP ${response.status}] ${snippet || response.statusText || 'Respuesta no JSON del servidor.'}`,
             response.status
           );
         }
         throw new Error(
-          'El servidor de análisis devolvió una respuesta incompleta. Por favor, presiona Reintentar en unos segundos.'
+          `[${phaseLabel} · HTTP ${response.status}] Respuesta no JSON del servidor: ${snippet || '(vacía)'}`
         );
       }
 
       if (!response.ok) {
-        const apiErr = typeof payload.error === 'string' ? payload.error : '';
-        if (
-          apiErr &&
-          !/\[Google API|UNAVAILABLE|RESOURCE_EXHAUSTED|INTERNAL|\b429\b|\b502\b|\b503\b|\b504\b/i.test(
-            apiErr
-          )
-        ) {
-          throw new PhaseHttpError(apiErr, response.status);
-        }
-        if (response.status === 503 || response.status === 502 || response.status === 504) {
-          throw new PhaseHttpError(
-            'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.',
-            response.status
-          );
-        }
-        if (response.status === 429) {
-          throw new PhaseHttpError(
-            'El servicio gratuito alcanzó temporalmente su límite de solicitudes. Por favor, espera unos segundos y presiona Reintentar.',
-            response.status
-          );
-        }
-        throw new PhaseHttpError(
-          'No se pudo completar el análisis radiológico en este momento. Por favor, presiona Reintentar en unos segundos.',
-          response.status
-        );
+        const apiErr = typeof payload.error === 'string' ? payload.error.trim() : '';
+        const formatted = apiErr
+          ? apiErr.startsWith('[')
+            ? apiErr
+            : `[${phaseLabel} · HTTP ${response.status}] ${apiErr}`
+          : `[${phaseLabel} · HTTP ${response.status}] ${response.statusText || 'Error sin detalle en la respuesta del servidor.'}`;
+        throw new PhaseHttpError(formatted, response.status);
       }
 
       return payload as T;
@@ -590,26 +557,8 @@ export function App() {
         }
         setReport(null);
         setReportMeta(null);
-        const rawErr = (err as Error)?.message || '';
-        const looksTechnicalOrEnglish =
-          /failed to fetch|networkerror|load failed|abort|timeout|\b429\b|\b502\b|\b503\b|\b504\b|unavailable|resource_exhausted|google api|unexpected token|json/i.test(
-            rawErr
-          );
-        if (!rawErr) {
-          setErrorMsg(
-            'No se pudo completar la lectura radiológica. Por favor, presiona Reintentar en unos segundos.'
-          );
-        } else if (/failed to fetch|networkerror|load failed/i.test(rawErr)) {
-          setErrorMsg(
-            'No se pudo conectar con el servidor de análisis. Verifica tu conexión a internet y presiona Reintentar.'
-          );
-        } else if (looksTechnicalOrEnglish) {
-          setErrorMsg(
-            'El servidor de análisis está saturado en este momento. Por favor, presiona Reintentar en unos segundos.'
-          );
-        } else {
-          setErrorMsg(rawErr);
-        }
+        const rawErr = (err as Error)?.message?.trim() || String(err || '');
+        setErrorMsg(rawErr || 'Error desconocido al ejecutar el análisis radiológico.');
       } finally {
         if (analysisRunIdRef.current === runId) {
           setStatusOverrideLegend(null);
